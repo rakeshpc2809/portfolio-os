@@ -69,8 +69,27 @@ public final class RebalanceInvariantVerifier {
         Map<BucketType, BigDecimal> postTradeBucketValuesInr,
         BigDecimal cashOverflowInr,
         BigDecimal summaryTaxInr,
-        BigDecimal remainingAnnual112aExemptionInr
-    ) {}
+        BigDecimal remainingAnnual112aExemptionInr,
+        BigDecimal freshCashInflowInr
+    ) {
+        public VerifiablePlan(
+            TriggerType triggerType,
+            boolean urgent,
+            boolean coreTrimmed,
+            BigDecimal effectiveActiveCorpusInr,
+            List<LotOrder> soldLots,
+            Map<String, List<LocalDate>> remainingUnsoldLotDatesByFolioIsin,
+            List<BuyOrder> buyOrders,
+            Map<BucketType, BigDecimal> postTradeBucketValuesInr,
+            BigDecimal cashOverflowInr,
+            BigDecimal summaryTaxInr,
+            BigDecimal remainingAnnual112aExemptionInr
+        ) {
+            this(triggerType, urgent, coreTrimmed, effectiveActiveCorpusInr, soldLots,
+                remainingUnsoldLotDatesByFolioIsin, buyOrders, postTradeBucketValuesInr,
+                cashOverflowInr, summaryTaxInr, remainingAnnual112aExemptionInr, BigDecimal.ZERO);
+        }
+    }
 
     public record PreTradeLotSnapshot(
         String lotId,
@@ -105,12 +124,15 @@ public final class RebalanceInvariantVerifier {
         // INVARIANT 1: Strict Conservation of Money (Down to 1 Paisa)
         BigDecimal totalSells = plan.soldLots().stream()
             .map(LotOrder::netProceedsInr).reduce(BigDecimal.ZERO, BigDecimal::add);
+        BigDecimal freshCash = plan.freshCashInflowInr() != null ? plan.freshCashInflowInr() : BigDecimal.ZERO;
+        BigDecimal totalSources = totalSells.add(freshCash);
         BigDecimal totalBuys = plan.buyOrders().stream()
             .map(BuyOrder::amountInr).reduce(BigDecimal.ZERO, BigDecimal::add);
-        BigDecimal accountingDiff = totalSells.subtract(totalBuys.add(plan.cashOverflowInr())).abs();
+        BigDecimal accountingDiff = totalSources.subtract(totalBuys.add(plan.cashOverflowInr())).abs();
         if (accountingDiff.compareTo(new BigDecimal("0.01")) > 0) {
             throw new IllegalStateException(
                 "INVARIANT_1_VIOLATION: Conservation of money failed. Sells=" + totalSells
+                + ", FreshCash=" + freshCash
                 + ", Buys=" + totalBuys + ", CashOverflow=" + plan.cashOverflowInr());
         }
 

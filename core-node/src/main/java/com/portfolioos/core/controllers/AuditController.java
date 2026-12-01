@@ -55,7 +55,7 @@ public class AuditController {
         Set<String> heldIsins = openLots.stream().map(Lot::assetId).collect(Collectors.toSet());
         Map<String, BigDecimal> peakNavMap = marketDataRepository.get52WeekPeakNavs(heldIsins);
         var seriesWithDates = marketDataRepository.getNavHistorySeriesWithDates(heldIsins);
-        Map<String, Map<String, Object>> quantMetricsMap = Collections.emptyMap();
+        Map<String, Map<String, Object>> quantMetricsMap = computeQuantMetrics(seriesWithDates);
 
         Map<String, List<Lot>> grouped = openLots.stream().collect(Collectors.groupingBy(Lot::assetId));
         List<FundHealthItem> items = new ArrayList<>();
@@ -100,6 +100,68 @@ public class AuditController {
             "as_of", today.toString(),
             "fund_count", items.size(),
             "funds", items
+        ));
+    }
+
+    private Map<String, Map<String, Object>> computeQuantMetrics(
+        Map<String, MarketDataRepository.NavHistorySeriesEntry> seriesMap
+    ) {
+        if (seriesMap == null || seriesMap.isEmpty()) {
+            return Collections.emptyMap();
+        }
+        Map<String, Map<String, Object>> result = new HashMap<>();
+        for (Map.Entry<String, MarketDataRepository.NavHistorySeriesEntry> entry : seriesMap.entrySet()) {
+            List<Double> navs = entry.getValue() != null ? entry.getValue().navs() : null;
+            if (navs == null || navs.size() < 2) continue;
+
+            List<Double> returns = new ArrayList<>(navs.size() - 1);
+            double peak = navs.get(0);
+            double maxDd = 0.0;
+            for (int i = 0; i < navs.size(); i++) {
+                double cur = navs.get(i);
+                if (cur > peak) peak = cur;
+                if (peak > 0.0) {
+                    double dd = ((cur - peak) / peak) * 100.0;
+                    if (dd < maxDd) maxDd = dd;
+                }
+                if (i > 0 && navs.get(i - 1) > 0.0) {
+                    returns.add((cur - navs.get(i - 1)) / navs.get(i - 1));
+                }
+            }
+
+            double first = navs.get(0);
+            double last = navs.get(navs.size() - 1);
+            double totalRetPct = first > 0.0 ? ((last - first) / first) * 100.0 : 0.0;
+
+            double annVolPct = 0.0;
+            if (returns.size() >= 2) {
+                double mean = returns.stream().mapToDouble(Double::doubleValue).average().orElse(0.0);
+                double variance = returns.stream()
+                    .mapToDouble(r -> (r - mean) * (r - mean))
+                    .sum() / (returns.size() - 1);
+                annVolPct = Math.sqrt(variance) * Math.sqrt(252.0) * 100.0;
+            }
+
+            Map<String, Object> m = new LinkedHashMap<>();
+            m.put("annualizedVolatilityPct", Math.round(annVolPct * 100.0) / 100.0);
+            m.put("totalReturnPct", Math.round(totalRetPct * 100.0) / 100.0);
+            m.put("maxDrawdownPct", Math.round(maxDd * 100.0) / 100.0);
+            m.put("sampleDays", navs.size());
+            result.put(entry.getKey(), m);
+        }
+        return result;
+    }
+
+    @GetMapping("/benchmark-series")
+    public ResponseEntity<Map<String, Object>> getBenchmarkSeries(
+        @org.springframework.web.bind.annotation.RequestParam(value = "id", defaultValue = "NIFTY_500_TRI") String benchmarkId
+    ) {
+        var series = marketDataRepository.getBenchmarkSeries(benchmarkId);
+        return ResponseEntity.ok(Map.of(
+            "status", "OK",
+            "benchmark_id", benchmarkId,
+            "dates", series.dates(),
+            "levels", series.navs()
         ));
     }
 }

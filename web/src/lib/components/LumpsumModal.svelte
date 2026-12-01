@@ -35,7 +35,6 @@
       aria-label="Fresh Bank Cash Router"
       tabindex="-1"
       onclick={(e) => e.stopPropagation()}
-      onkeydown={(e) => e.stopPropagation()}
     >
       <div class="drawer-top">
         <span class="drawer-kicker">DEPLOY FRESH BANK CASH</span>

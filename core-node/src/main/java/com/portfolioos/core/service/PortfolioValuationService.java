@@ -472,10 +472,6 @@ public class PortfolioValuationService {
         );
     }
 
-    public GoalSummaryResponse getGoalSummary() {
-        return new GoalSummaryResponse("0.00", "0.00", "0.00", Map.of(), List.of());
-    }
-
     public FireSummaryResponse getFireSummary() {
         LedgerCacheService.CachedLedgerState state = cacheService.getCachedState();
         if (state == null) {

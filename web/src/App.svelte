@@ -1,6 +1,16 @@
 <script lang="ts">
   import { onMount } from 'svelte';
-  import { fetchJson, getAuthToken, setAuthToken, loadDashboardData, type SnapshotDto, type RebalancePlanDto } from './lib/api';
+  import {
+    fetchJson,
+    getAuthToken,
+    setAuthToken,
+    loadDashboardData,
+    fetchBackupStatus,
+    type SnapshotDto,
+    type RebalancePlanDto,
+    type ReconciliationAssetResult,
+    type BackupStatusDto
+  } from './lib/api';
   import { formatINR, formatPercent, formatCompactINR } from './lib/formatters';
   import HudMetricCard from './lib/components/HudMetricCard.svelte';
   import TimelineChart from './lib/components/TimelineChart.svelte';
@@ -9,6 +19,8 @@
   import RebalanceFireView from './lib/components/RebalanceFireView.svelte';
   import LumpsumModal from './lib/components/LumpsumModal.svelte';
   import CommandPalette from './lib/components/CommandPalette.svelte';
+  import ReconciliationDiffModal from './lib/components/ReconciliationDiffModal.svelte';
+  import ManualLedgerModal from './lib/components/ManualLedgerModal.svelte';
   import { 
     LayoutDashboard, 
     Receipt, 
@@ -54,6 +66,23 @@
   let showCommandPalette = $state(false);
   let showLumpsumModal = $state(false);
   let showCasModal = $state(false);
+  let showTokenModal = $state(false);
+  let showManualLedgerModal = $state(false);
+  let showReconDiffModal = $state(false);
+  let reconDiffMessage = $state('');
+  let reconDiffResults = $state<ReconciliationAssetResult[]>([]);
+  let backupStatus = $state<BackupStatusDto | null>(null);
+  let inspectedFundIsin = $state<string | null>(null);
+  let toastMsg = $state<{ text: string; type: 'error' | 'info' } | null>(null);
+  let toastTimer: ReturnType<typeof setTimeout> | null = null;
+
+  function showToast(text: string, type: 'error' | 'info' = 'info') {
+    toastMsg = { text, type };
+    if (toastTimer) clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => {
+      toastMsg = null;
+    }, 5000);
+  }
   let casPassword = $state('');
   let casFile = $state<File | null>(null);
   let casUploading = $state(false);
@@ -122,6 +151,7 @@
     try {
       const data = await loadDashboardData();
       snapshot = data;
+      fetchBackupStatus().then((b) => { backupStatus = b; }).catch(() => {});
     } catch (e: any) {
       error = e.message || 'Failed to fetch snapshot';
     } finally {
@@ -142,7 +172,7 @@
       await fetchJson('/sync/refresh', { method: 'POST' });
       await loadSnapshot();
     } catch (e: any) {
-      alert('AMFI NAV Sync Failed: ' + e.message);
+      showToast('AMFI NAV Sync Failed: ' + (e?.message || 'Unknown error'), 'error');
     } finally {
       syncing = false;
     }
@@ -207,7 +237,23 @@
       });
 
       if (!resp.ok) {
-        throw new Error(`Upload failed (${resp.status}): ${await resp.text()}`);
+        const rawText = await resp.text();
+        if (resp.status === 422) {
+          try {
+            const errBody = JSON.parse(rawText);
+            if (errBody?.error === 'RECONCILIATION_GATE_FAILURE' && Array.isArray(errBody?.assetResults)) {
+              reconDiffMessage = String(errBody.message || 'Unit reconciliation mismatch detected.');
+              reconDiffResults = errBody.assetResults as ReconciliationAssetResult[];
+              showCasModal = false;
+              showReconDiffModal = true;
+              casStatusMsg = null;
+              return;
+            }
+          } catch {
+            // Fall through to generic error message if body isn't JSON
+          }
+        }
+        throw new Error(`Upload failed (${resp.status}): ${rawText}`);
       }
       casStatusMsg = 'Statements parsed & ledger synced successfully!';
       setTimeout(() => {
@@ -261,14 +307,10 @@
     // Expose window handlers for tests and backward compatibility
     if (typeof window !== 'undefined') {
       (window as any).openTaxLotInspector = () => { activeTab = 'taxlots'; };
-      (window as any).closeTaxLotInspector = () => {};
       (window as any).openItrOverlay = exportItr2Zip;
-      (window as any).closeItrOverlay = () => {};
       (window as any).openLumpsumModal = () => { showLumpsumModal = true; };
       (window as any).closeLumpsumModal = () => { showLumpsumModal = false; };
       (window as any).closeCasPasswordModal = () => { showCasModal = false; };
-      (window as any).toggleBucketRow = () => {};
-      (window as any).toggleAllBuckets = () => {};
     }
 
     loadSnapshot();
@@ -293,6 +335,21 @@
           {#if snapshot.sync_info.ledger_hmac_verified}
             <span class="hmac-verified" title="Ledger cryptographic integrity verified">HMAC Secure</span>
           {/if}
+        </div>
+      {/if}
+      {#if backupStatus}
+        <div
+          class="freshness-tag"
+          title={backupStatus.latestFile ? `Latest: ${backupStatus.latestFile} (${backupStatus.backupCount} backups${backupStatus.encrypted ? ', AES-256' : ''})` : 'No SQLite backups found in data/backups'}
+        >
+          <ShieldCheck size={12} />
+          <span>
+            {#if backupStatus.status === 'OK' && backupStatus.lastBackupAt}
+              Backup: {backupStatus.lastBackupAt.slice(0, 10)}
+            {:else}
+              No Backup
+            {/if}
+          </span>
         </div>
       {/if}
     </div>
@@ -359,6 +416,28 @@
           <Eye size={15} />
           <span class="btn-text">Live Mode</span>
         {/if}
+      </button>
+
+      <!-- Manual Ledger & Tax Overrides Trigger -->
+      <button
+        type="button"
+        class="action-btn"
+        onclick={() => showManualLedgerModal = true}
+        title="Manual Ledger Entry, 2018 FMV & Sec 74 Carry-Forward"
+      >
+        <Sliders size={15} />
+        <span class="btn-text">Adjustments</span>
+      </button>
+
+      <!-- Token Settings Trigger -->
+      <button
+        type="button"
+        class="action-btn"
+        onclick={() => { tokenInputValue = getAuthToken(); showTokenModal = true; }}
+        title="API Auth Token Settings"
+        aria-label="API Auth Token Settings"
+      >
+        <KeyRound size={15} />
       </button>
 
       <!-- Sync Button -->
@@ -542,6 +621,47 @@
           </div>
           <button type="button" class="retry-btn" onclick={loadSnapshot}>Retry Connection</button>
         </div>
+      {:else if snapshot && (!snapshot.holdings || snapshot.holdings.length === 0)}
+        <div class="onboarding-panel" style="padding:2rem;border:1px solid var(--border-strong);border-radius:var(--radius-md);background:var(--bg-surface);max-width:680px;margin:2rem auto;">
+          <h3 style="margin:0 0 0.5rem;font-size:1.1rem;color:var(--ink-primary);">Welcome to Portfolio OS</h3>
+          <p style="margin:0 0 1.25rem;color:var(--ink-muted);font-size:0.88rem;">
+            Your ledger is currently empty. Complete these three steps to initialize your portfolio:
+          </p>
+          <div style="display:grid;gap:0.75rem;">
+            <div style="display:flex;align-items:center;justify-content:space-between;padding:0.75rem 1rem;border:1px solid var(--border-hair);border-radius:var(--radius-sm);">
+              <div>
+                <div style="font-weight:600;font-size:0.9rem;">1. Configure API Auth Token</div>
+                <div style="font-size:0.78rem;color:var(--ink-muted);">
+                  {getAuthToken() ? 'Token configured in browser storage.' : 'Set API_AUTH_TOKEN to authorize Core Node requests.'}
+                </div>
+              </div>
+              <button type="button" class="action-btn" onclick={() => { tokenInputValue = getAuthToken(); showTokenModal = true; }}>
+                <KeyRound size={14} />
+                <span>{getAuthToken() ? 'Update Token' : 'Set Token'}</span>
+              </button>
+            </div>
+            <div style="display:flex;align-items:center;justify-content:space-between;padding:0.75rem 1rem;border:1px solid var(--border-hair);border-radius:var(--radius-sm);">
+              <div>
+                <div style="font-weight:600;font-size:0.9rem;">2. Upload First CAS Statement</div>
+                <div style="font-size:0.78rem;color:var(--ink-muted);">Import your CAMS / KFintech CAS PDF or CSV to build FIFO tax lots.</div>
+              </div>
+              <button type="button" class="action-btn highlight-cyan" onclick={() => showCasModal = true}>
+                <Upload size={14} />
+                <span>Import CAS</span>
+              </button>
+            </div>
+            <div style="display:flex;align-items:center;justify-content:space-between;padding:0.75rem 1rem;border:1px solid var(--border-hair);border-radius:var(--radius-sm);">
+              <div>
+                <div style="font-weight:600;font-size:0.9rem;">3. Sync Latest AMFI NAVs</div>
+                <div style="font-size:0.78rem;color:var(--ink-muted);">Fetch current mutual fund NAVs and verify ledger HMAC.</div>
+              </div>
+              <button type="button" class="action-btn" onclick={triggerSync} disabled={syncing}>
+                <RefreshCw size={14} class={syncing ? 'spin' : ''} />
+                <span>{syncing ? 'Syncing...' : 'Sync NAVs'}</span>
+              </button>
+            </div>
+          </div>
+        </div>
       {:else if activeTab === 'overview'}
         <div id="panel-overview" role="tabpanel" aria-labelledby="tab-overview" class="tab-panel">
           <!-- Strategic Bucket Drift Matrix -->
@@ -550,7 +670,8 @@
             holdings={snapshot?.holdings}
             policyMeta={snapshot?.policy_meta}
             quietMode={quietMode}
-            onInspectFund={(_isin) => {
+            onInspectFund={(isin) => {
+              inspectedFundIsin = isin;
               activeTab = 'taxlots';
             }}
           />
@@ -585,6 +706,7 @@
             quietMode={quietMode}
             isOffline={Boolean(snapshot?.is_offline_cache)}
             ltcgRemaining={snapshot?.portfolio_summary?.ltcg_exemption_remaining}
+            initialIsin={inspectedFundIsin}
           />
         </div>
       {:else if activeTab === 'rebalance'}
@@ -646,6 +768,7 @@
     }}
     ontogglequiet={toggleQuietMode}
     onopenlumpsum={() => showLumpsumModal = true}
+    onopencas={() => showCasModal = true}
     onsync={triggerSync}
     onexportitr={exportItr2Zip}
   />
@@ -656,6 +779,20 @@
     netWorth={snapshot?.portfolio_summary?.net_worth}
     quietMode={quietMode}
     onclose={() => showLumpsumModal = false}
+  />
+
+  <ReconciliationDiffModal
+    open={showReconDiffModal}
+    message={reconDiffMessage}
+    assetResults={reconDiffResults}
+    onclose={() => showReconDiffModal = false}
+    onretryupload={() => showCasModal = true}
+  />
+
+  <ManualLedgerModal
+    open={showManualLedgerModal}
+    onclose={() => showManualLedgerModal = false}
+    onsaved={loadSnapshot}
   />
 
   <!-- CAS Password & Statement Upload Modal -->
@@ -674,7 +811,6 @@
         aria-labelledby="cas-modal-title"
         tabindex="-1"
         onclick={(e) => e.stopPropagation()}
-        onkeydown={(e) => e.stopPropagation()}
       >
         <div class="modal-header">
           <h3 id="cas-modal-title" class="modal-title">Import CAS E-Statement</h3>
@@ -733,6 +869,95 @@
           </button>
         </div>
       </div>
+    </div>
+  {/if}
+
+  <!-- API Auth Token Settings Modal -->
+  {#if showTokenModal}
+    <div
+      id="tokenSettingsModal"
+      class="modal-backdrop"
+      role="presentation"
+      onclick={() => showTokenModal = false}
+      onkeydown={(e) => { if (e.key === 'Escape') showTokenModal = false; }}
+    >
+      <div
+        class="modal-card"
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="token-modal-title"
+        tabindex="-1"
+        onclick={(e) => e.stopPropagation()}
+      >
+        <div class="modal-header">
+          <h3 id="token-modal-title" class="modal-title">API Auth Token</h3>
+          <button type="button" class="close-btn" onclick={() => showTokenModal = false} aria-label="Close dialog">✕</button>
+        </div>
+
+        <div class="modal-body">
+          <p class="modal-desc">
+            Configure the <code>API_AUTH_TOKEN</code> used to authenticate requests to Core Node (<code>X-Api-Auth-Token</code>).
+          </p>
+          <div class="field-group">
+            <label for="api-token-input" class="field-label">API_AUTH_TOKEN:</label>
+            <input
+              id="api-token-input"
+              type="password"
+              placeholder="Enter API_AUTH_TOKEN"
+              bind:value={tokenInputValue}
+              class="password-input mono"
+              onkeydown={(e) => {
+                if (e.key === 'Enter') {
+                  setAuthToken(tokenInputValue.trim());
+                  showTokenModal = false;
+                  loadSnapshot();
+                }
+              }}
+            />
+          </div>
+        </div>
+
+        <div class="modal-footer">
+          <button
+            type="button"
+            class="cancel-btn"
+            onclick={() => {
+              setAuthToken('');
+              tokenInputValue = '';
+              showTokenModal = false;
+              showToast('API token cleared.', 'info');
+              loadSnapshot();
+            }}
+          >Clear Token</button>
+          <button type="button" class="cancel-btn" onclick={() => showTokenModal = false}>Cancel</button>
+          <button
+            type="button"
+            class="submit-btn"
+            onclick={() => {
+              setAuthToken(tokenInputValue.trim());
+              showTokenModal = false;
+              showToast('API token updated.', 'info');
+              loadSnapshot();
+            }}
+          >
+            <KeyRound size={14} />
+            <span>Save & Reload</span>
+          </button>
+        </div>
+      </div>
+    </div>
+  {/if}
+
+  {#if toastMsg}
+    <div
+      class="toast-banner"
+      class:toast-error={toastMsg.type === 'error'}
+      role="status"
+      aria-live="polite"
+      style="position:fixed;bottom:1.25rem;right:1.25rem;z-index:900;display:flex;align-items:center;gap:0.75rem;padding:0.75rem 1rem;border-radius:var(--radius-sm);background:var(--bg-surface);border:1px solid {toastMsg.type === 'error' ? 'var(--state-danger)' : 'var(--border-strong)'};color:{toastMsg.type === 'error' ? 'var(--state-danger)' : 'var(--ink-primary)'};box-shadow:0 8px 24px rgba(0,0,0,0.45);font-size:0.85rem;max-width:420px;"
+    >
+      <span>{toastMsg.text}</span>
+      <button type="button" onclick={() => toastMsg = null} aria-label="Dismiss notification" style="background:none;border:none;color:inherit;cursor:pointer;font-weight:600;">✕</button>
     </div>
   {/if}
 </div>

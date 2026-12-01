@@ -135,7 +135,7 @@ class CasPdfParser:
                 raise ValueError(
                     f"INCORRECT_OR_MISSING_PASSWORD: CAS PDF is password protected. {e}"
                 )
-            print(f"casparser notice: {e}, falling back to custom line parser.")
+            logger.warning("casparser notice: %s, falling back to custom line parser.", e)
 
         # Fallback to pdfplumber regex line parser
         try:
@@ -160,12 +160,18 @@ class CasPdfParser:
 
                         isin_match = ISIN_REGEX.search(line_str)
                         if isin_match:
-                            current_isin = isin_match.group(1)
+                            new_isin = isin_match.group(1)
+                            if new_isin != current_isin:
+                                current_isin = new_isin
+                                current_closing_units = None
 
                         if "ISIN:" in line_str or ("Fund" in line_str and "Registrar" in line_str):
-                            current_scheme = (
+                            new_scheme = (
                                 line_str.split(" - ISIN:")[0].split("(Advisor")[0].strip()
                             )
+                            if new_scheme != current_scheme:
+                                current_scheme = new_scheme
+                                current_closing_units = None
 
                         close_match = CLOSING_BAL_REGEX.search(line_str)
                         if close_match:
@@ -306,7 +312,8 @@ class CasPdfParser:
                                     )
                                 )
         except Exception as err:
-            print(f"Fallback parser error: {err}")
+            logger.error("Fallback parser error: %s", err)
+            raise
 
         from .sip_detector import detect_and_tag_sips
 

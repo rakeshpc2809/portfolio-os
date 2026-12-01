@@ -51,6 +51,13 @@
             <artifactId>jackson-datatype-jsr310</artifactId>
         </dependency>
 
+        <!-- OpenAPI Spec Generation -->
+        <dependency>
+            <groupId>org.springdoc</groupId>
+            <artifactId>springdoc-openapi-starter-webmvc-api</artifactId>
+            <version>3.2.1</version>
+        </dependency>
+
 
         <!-- Testing -->
         <dependency>

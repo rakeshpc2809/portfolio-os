@@ -1,7 +1,6 @@
 import os
 import tempfile
 import unittest
-from datetime import date
 from pathlib import Path
 
 from parsers.broker_csv_parser import BrokerCsvParser
@@ -56,6 +55,10 @@ class TestBrokerCsvParser(unittest.TestCase):
 
 class TestCasPdfParser(unittest.TestCase):
     def test_cas_parser_non_date_txn_raises_value_error(self):
+        from unittest.mock import patch
+
+        from parsers.cas_parser import CasPdfParser
+
         class MockTxn:
             def __init__(self):
                 self.type = "PURCHASE"
@@ -68,74 +71,88 @@ class TestCasPdfParser(unittest.TestCase):
             def __init__(self):
                 self.isin = "INF109KC12U0"
                 self.scheme = "ICICI Prudential Nifty LargeMidcap 250 Index Fund"
+                self.close = 10.0
                 self.transactions = [MockTxn()]
 
         class MockFolio:
             def __init__(self):
+                self.folio = "123456/78"
                 self.schemes = [MockScheme()]
 
         class MockCasData:
             def __init__(self):
                 self.folios = [MockFolio()]
 
-        # Test line parsing logic directly
-        scheme_name = "ICICI Prudential Nifty LargeMidcap 250 Index Fund"
-        txn = MockTxn()
-        with self.assertRaises(ValueError) as ctx:
-            if not isinstance(txn.date, date):
-                raise ValueError(
-                    f"Unparseable transaction date encountered in scheme: {scheme_name}"
-                )
+        with patch("casparser.read_cas_pdf", return_value=MockCasData()):
+            with self.assertRaises(ValueError) as ctx:
+                CasPdfParser("dummy.pdf").parse_events()
         self.assertIn("Unparseable transaction date encountered in scheme", str(ctx.exception))
 
     def test_cas_parser_fallback_numeric_extraction_right_to_left(self):
         from decimal import Decimal
+        from unittest.mock import MagicMock, patch
 
-        from parsers.cas_parser import TOKEN_REGEX
+        from parsers.cas_parser import CasPdfParser
 
-        line_str = (
-            "10-Jan-2026 Systematic Investment Nifty 250 Index 10,000.00 656.168 15.24 1,312.336"
+        sample_text = "\n".join(
+            [
+                "Folio No: 1234567/89",
+                "ICICI Prudential Nifty LargeMidcap 250 Index Fund - ISIN: INF109KC12U0",
+                "10-Jan-2026 Systematic Investment Nifty 250 Index 10,000.00 656.168 15.24 1,312.336",
+                "Closing Unit Balance: 1,312.336",
+            ]
         )
-        num_tokens = TOKEN_REGEX.findall(line_str)
-        clean_nums = []
-        for tok in num_tokens:
-            is_neg = tok.startswith("(") and tok.endswith(")")
-            raw_val = tok.replace("(", "").replace(")", "").replace(",", "").strip()
-            try:
-                val = Decimal(raw_val)
-                if is_neg:
-                    val = -val
-                clean_nums.append(val)
-            except Exception:
-                pass
 
-        self.assertGreaterEqual(len(clean_nums), 4)
-        cand_amt, cand_u, cand_p = abs(clean_nums[-4]), abs(clean_nums[-3]), abs(clean_nums[-2])
-        if cand_u * cand_p > Decimal("0") and abs(cand_u * cand_p - cand_amt) <= max(
-            cand_amt * Decimal("0.02"), Decimal("10.0")
+        mock_page = MagicMock()
+        mock_page.extract_text.return_value = sample_text
+        mock_pdf = MagicMock()
+        mock_pdf.pages = [mock_page]
+        mock_pdf.__enter__.return_value = mock_pdf
+        mock_pdf.__exit__.return_value = False
+
+        with (
+            patch("casparser.read_cas_pdf", side_effect=RuntimeError("casparser unavailable")),
+            patch("pdfplumber.open", return_value=mock_pdf),
         ):
-            amount, units, price = cand_amt, cand_u, cand_p
-        else:
-            amount, units, price = abs(clean_nums[-3]), abs(clean_nums[-2]), abs(clean_nums[-1])
+            events = CasPdfParser("dummy.pdf").parse_events()
 
+        self.assertEqual(len(events), 1)
+        ev = events[0]
         self.assertEqual(
-            amount, Decimal("10000.00"), "Must extract 10,000.00, ignoring '250' in scheme title"
+            ev.gross_amount,
+            Decimal("10000.00"),
+            "Must extract 10,000.00, ignoring '250' in scheme title",
         )
-        self.assertEqual(units, Decimal("656.168"))
-        self.assertEqual(price, Decimal("15.24"))
+        self.assertEqual(ev.units, Decimal("656.168"))
+        self.assertEqual(ev.price_per_unit, Decimal("15.24"))
+        self.assertEqual(ev.declared_closing_units, Decimal("1312.336"))
 
     def test_cas_parser_fallback_invalid_date_raises_value_error(self):
-        date_str = "99-XYZ-2024"
-        line_str = "99-XYZ-2024 Purchase - 1000.00 (10.000) 100.00"
-        with self.assertRaises(ValueError) as ctx:
-            try:
-                from datetime import datetime
+        from unittest.mock import MagicMock, patch
 
-                datetime.strptime(date_str, "%d-%b-%Y").date()
-            except ValueError as e:
-                raise ValueError(
-                    f"CRITICAL: Failed to parse date string '{date_str}' in CAS fallback parser. Raw line: {line_str}"
-                ) from e
+        from parsers.cas_parser import CasPdfParser
+
+        sample_text = "\n".join(
+            [
+                "Folio No: 1234567/89",
+                "ICICI Prudential Nifty LargeMidcap 250 Index Fund - ISIN: INF109KC12U0",
+                "99-XYZ-2024 Purchase - 1000.00 (10.000) 100.00",
+            ]
+        )
+
+        mock_page = MagicMock()
+        mock_page.extract_text.return_value = sample_text
+        mock_pdf = MagicMock()
+        mock_pdf.pages = [mock_page]
+        mock_pdf.__enter__.return_value = mock_pdf
+        mock_pdf.__exit__.return_value = False
+
+        with (
+            patch("casparser.read_cas_pdf", side_effect=RuntimeError("casparser unavailable")),
+            patch("pdfplumber.open", return_value=mock_pdf),
+        ):
+            with self.assertRaises(ValueError) as ctx:
+                CasPdfParser("dummy.pdf").parse_events()
         self.assertIn(
             "CRITICAL: Failed to parse date string '99-XYZ-2024' in CAS fallback parser",
             str(ctx.exception),

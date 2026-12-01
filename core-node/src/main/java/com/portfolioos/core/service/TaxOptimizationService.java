@@ -38,23 +38,32 @@ public class TaxOptimizationService {
     private final FifoMatcher fifoMatcher = new FifoMatcher();
 
     public TaxOptimizationService(EventStorePort eventStore) {
-        this(eventStore, (com.portfolioos.core.persistence.MarketDataRepository) null, null);
+        this(eventStore, (com.portfolioos.core.persistence.MarketDataRepository) null, null, null);
     }
 
     public TaxOptimizationService(EventStorePort eventStore, com.portfolioos.core.persistence.MarketDataRepository marketDataRepository) {
-        this(eventStore, marketDataRepository, null);
+        this(eventStore, marketDataRepository, null, null);
+    }
+
+    public TaxOptimizationService(
+        EventStorePort eventStore,
+        com.portfolioos.core.persistence.MarketDataRepository marketDataRepository,
+        LedgerCacheService cacheService
+    ) {
+        this(eventStore, marketDataRepository, cacheService, null);
     }
 
     @org.springframework.beans.factory.annotation.Autowired
     public TaxOptimizationService(
         EventStorePort eventStore,
         @org.springframework.beans.factory.annotation.Autowired(required = false) com.portfolioos.core.persistence.MarketDataRepository marketDataRepository,
-        @org.springframework.beans.factory.annotation.Autowired(required = false) LedgerCacheService cacheService
+        @org.springframework.beans.factory.annotation.Autowired(required = false) LedgerCacheService cacheService,
+        @org.springframework.beans.factory.annotation.Autowired(required = false) AmfiNavSync amfiSync
     ) {
         this.eventStore = eventStore;
         this.marketDataRepository = marketDataRepository;
         this.cacheService = cacheService;
-        this.amfiSync = new AmfiNavSync(marketDataRepository);
+        this.amfiSync = amfiSync != null ? amfiSync : new AmfiNavSync(marketDataRepository);
     }
 
     private LedgerCacheService.CachedLedgerState resolveState() {
@@ -258,7 +267,10 @@ public class TaxOptimizationService {
         String currentFy = (fy != null && !fy.isBlank()) ? fy : TaxRulesLoader.detectFiscalYear(LocalDate.now());
 
         ExemptionTracker.ExemptionStatus status = ExemptionTracker.calculateExemptionStatus(matchedLots, currentFy);
-        BigDecimal remExemption = new BigDecimal(status.exemptionRemaining());
+        BigDecimal reserved = reservedExemption != null ? reservedExemption : BigDecimal.ZERO;
+        BigDecimal remExemption = new BigDecimal(status.exemptionRemaining())
+            .subtract(reserved)
+            .max(BigDecimal.ZERO);
 
         RebalanceWaterfallEngine.WaterfallResult result = RebalanceWaterfallEngine.buildTrimWaterfall(
             null, targetAmount, openLots, navMap, remExemption, true, LocalDate.now(), currentFy

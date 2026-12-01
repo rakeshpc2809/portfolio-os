@@ -3,6 +3,7 @@ package com.portfolioos.core.service;
 import com.portfolioos.core.dtos.ReportDtos.*;
 import com.portfolioos.core.model.EventType;
 import com.portfolioos.core.model.TaxEvent;
+import com.portfolioos.core.nav.AmfiNavSync;
 import com.portfolioos.core.ports.EventStorePort;
 import org.junit.jupiter.api.Test;
 
@@ -10,10 +11,29 @@ import java.math.BigDecimal;
 import java.time.Instant;
 import java.time.LocalDate;
 import java.util.List;
+import java.util.Map;
 
 import static org.junit.jupiter.api.Assertions.*;
 
 class TaxOptimizationServiceTest {
+
+    private AmfiNavSync createMockAmfiSync(Map<String, BigDecimal> navs) {
+        return new AmfiNavSync() {
+            @Override
+            public Map<String, BigDecimal> getNavMap() {
+                return navs;
+            }
+
+            @Override
+            public Map<String, LocalDate> getNavDateMap() {
+                return Map.of();
+            }
+        };
+    }
+
+    private TaxOptimizationService createService(List<TaxEvent> events, Map<String, BigDecimal> navs) {
+        return new TaxOptimizationService(createMockEventStore(events), null, null, createMockAmfiSync(navs));
+    }
 
     private EventStorePort createMockEventStore(List<TaxEvent> events) {
         return new EventStorePort() {
@@ -52,8 +72,7 @@ class TaxOptimizationServiceTest {
 
         List<TaxEvent> events = List.of(acq1, acq2, disp2);
 
-        EventStorePort mockEventStore = createMockEventStore(events);
-        TaxOptimizationService service = new TaxOptimizationService(mockEventStore);
+        TaxOptimizationService service = createService(events, Map.of("INF109KC13X2", new BigDecimal("150.00")));
 
         List<HarvestOpportunityDto> opps = service.getHarvestOpportunities();
         assertNotNull(opps);
@@ -77,8 +96,7 @@ class TaxOptimizationServiceTest {
 
         List<TaxEvent> events = List.of(acq1);
 
-        EventStorePort mockEventStore = createMockEventStore(events);
-        TaxOptimizationService service = new TaxOptimizationService(mockEventStore);
+        TaxOptimizationService service = createService(events, Map.of("INF109KC13X2", new BigDecimal("150.00")));
 
         List<HarvestOpportunityDto> opps = service.getHarvestOpportunities();
         assertNotNull(opps);
@@ -115,8 +133,10 @@ class TaxOptimizationServiceTest {
             "CAS_IMPORT", Instant.now()
         );
 
-        EventStorePort mockEventStore = createMockEventStore(List.of(acqRecent, acqLoss, acqGain));
-        TaxOptimizationService service = new TaxOptimizationService(mockEventStore);
+        TaxOptimizationService service = createService(
+            List.of(acqRecent, acqLoss, acqGain),
+            Map.of("INF109KC13X2", new BigDecimal("60.00"))
+        );
 
         RebalancePreviewDto plan = service.getTaxOptimalLiquidationPlan(new BigDecimal("50000.00"), "2026-27");
         assertNotNull(plan);
@@ -140,8 +160,10 @@ class TaxOptimizationServiceTest {
             "CAS_IMPORT", Instant.now()
         );
 
-        EventStorePort mockEventStore = createMockEventStore(List.of(acq1));
-        TaxOptimizationService service = new TaxOptimizationService(mockEventStore);
+        TaxOptimizationService service = createService(
+            List.of(acq1),
+            Map.of("INF109KC13X2", new BigDecimal("180.00"))
+        );
 
         TaxOptimizationService.CombinedHarvestAndLiquidationPlanDto combined = service.getCombinedHarvestAndLiquidationPlan(new BigDecimal("50000.00"), "2026-27");
         assertNotNull(combined);
@@ -149,5 +171,15 @@ class TaxOptimizationServiceTest {
         assertNotNull(combined.liquidationPlan());
         assertNotNull(combined.coordinationSummary());
         assertTrue(combined.coordinationSummary().contains("Coordinated Plan"));
+
+        // Verify reservedExemption is subtracted from remaining exemption headroom:
+        // Total LTCG exemption is 125,000. If 100,000 is reserved, only 25,000 headroom remains
+        // for liquidation before taxable Section 112A LTCG kicks in.
+        RebalancePreviewDto restrictedPlan = service.getTaxOptimalLiquidationPlan(
+            new BigDecimal("100000.00"), "2026-27", new BigDecimal("100000.00")
+        );
+        BigDecimal consumed = new BigDecimal(restrictedPlan.ltcgExemptionHarvested());
+        assertTrue(consumed.compareTo(new BigDecimal("25000.00")) <= 0,
+            "Consumed exemption (" + consumed + ") must not exceed remaining headroom after reservation (25000.00)");
     }
 }

@@ -208,21 +208,6 @@ public class ReportDtos {
         boolean drawdownTriggerFired
     ) {}
 
-    public record GoalAllocationDto(
-        String holdingId,
-        String holdingName,
-        String goalTag,
-        String allocatedAmount
-    ) {}
-
-    public record GoalSummaryResponse(
-        String totalLiquidHoldings,
-        String allocatedGoalsAmount,
-        String unallocatedCash,
-        Map<String, String> allocationsByGoal,
-        List<GoalAllocationDto> goalAllocations
-    ) {}
-
     public record FireScenarioDto(
         @JsonProperty("scenario_id") String id,
         @JsonProperty("label") String label,

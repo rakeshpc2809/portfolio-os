@@ -138,11 +138,27 @@ public class LedgerCacheService {
                             hmacVerified = false;
                         }
                     }
-                    stateHolder.set(new CachedLedgerState(events, fifoResult, navMap, currentHash, now, health, navDateMap, hmacVerified));
-                    lastNavSyncTime = now;
+                    long navFreshness = "HEALTHY".equals(health)
+                        ? now
+                        : (current != null ? current.lastNavFreshnessTimestamp() : 0L);
+                    stateHolder.set(new CachedLedgerState(events, fifoResult, navMap, currentHash, navFreshness, health, navDateMap, hmacVerified));
+                    if ("HEALTHY".equals(health)) {
+                        lastNavSyncTime = now;
+                    }
                 }
             } catch (Exception e) {
-                System.err.println("Background cache refresh warning: " + e.getMessage());
+                log.error("Background cache refresh failed: {}", e.getMessage(), e);
+                CachedLedgerState current = stateHolder.get();
+                stateHolder.set(new CachedLedgerState(
+                    current != null ? current.events() : Collections.emptyList(),
+                    current != null ? current.fifoResult() : new FifoMatcher.FifoResult(Collections.emptyList(), Collections.emptyList()),
+                    current != null ? current.navMap() : Collections.emptyMap(),
+                    current != null ? current.ledgerHash() : "",
+                    current != null ? current.lastNavFreshnessTimestamp() : 0L,
+                    "ERROR",
+                    current != null && current.navDateMap() != null ? current.navDateMap() : Collections.emptyMap(),
+                    false
+                ));
             }
         }
     }
@@ -174,9 +190,12 @@ public class LedgerCacheService {
     }
 
     public void invalidateCache() {
-        AmfiNavSync.clearCache();
-        stateHolder.set(null);
-        refreshCacheInBackground();
+        synchronized (updateLock) {
+            AmfiNavSync.clearCache();
+            stateHolder.set(null);
+            lastNavSyncTime = 0L;
+            refreshCacheInBackground();
+        }
     }
 
     public Map<String, BigDecimal> getJan2018FmvMap() {

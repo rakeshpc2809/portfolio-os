@@ -3,9 +3,15 @@
   import {
     fetchJson,
     confirmRebalanceExecution,
+    fetchPendingOrders,
+    reconcilePendingOrder,
+    fetchFireProfile,
+    updateFireProfile,
     type HoldingDto,
     type PolicyMetaDto,
-    type RebalancePlanDto
+    type RebalancePlanDto,
+    type PendingRebalanceOrder,
+    type FireProfileDto
   } from '../api';
   import { formatCompactINR, formatINR } from '../formatters';
   import DrawdownRungsChart from './DrawdownRungsChart.svelte';
@@ -149,12 +155,76 @@
       }
       confirmMessage = { tone: 'ok', text: `Execution confirmed (${digest.slice(0, 10)})` };
       confirmStep = 'idle';
+      await loadPendingOrders();
       await onreloadsnapshot?.();
     } catch (e: any) {
       confirmMessage = { tone: 'danger', text: e?.message || 'Confirmation failed' };
       confirmStep = 'idle';
     }
   }
+
+  let pendingOrders = $state<PendingRebalanceOrder[]>([]);
+  let showFireEditor = $state(false);
+  let fireProfile = $state<FireProfileDto | null>(null);
+  let editScenarioId = $state('scen_1');
+  let editSwr = $state('3.0');
+  let editMonthlySip = $state('75000');
+  let savingFire = $state(false);
+
+  async function openFireEditor() {
+    showFireEditor = !showFireEditor;
+    if (showFireEditor && !fireProfile) {
+      try {
+        const prof = await fetchFireProfile();
+        fireProfile = prof;
+        const active = prof.scenarios.find((s) => s.active) || prof.scenarios[0];
+        if (active) editScenarioId = active.id;
+        editSwr = String(prof.swr_percent ?? 3.0);
+        editMonthlySip = String(prof.monthly_contribution ?? 75000);
+      } catch {
+        // ignore
+      }
+    }
+  }
+
+  async function handleSaveFireProfile() {
+    savingFire = true;
+    try {
+      const updated = await updateFireProfile({
+        activeScenarioId: editScenarioId,
+        swrPercent: Number(editSwr),
+        monthlyContribution: Number(editMonthlySip)
+      });
+      fireData = updated as FireSummary;
+      fireProfile = await fetchFireProfile();
+      showFireEditor = false;
+    } catch {
+      // ignore
+    } finally {
+      savingFire = false;
+    }
+  }
+
+  async function loadPendingOrders() {
+    try {
+      pendingOrders = await fetchPendingOrders(false);
+    } catch {
+      pendingOrders = [];
+    }
+  }
+
+  async function handleManualReconcile(orderId: string) {
+    try {
+      await reconcilePendingOrder(orderId);
+      await loadPendingOrders();
+    } catch {
+      // ignore
+    }
+  }
+
+  $effect(() => {
+    loadPendingOrders();
+  });
 
   const fireToday = $derived(Number(fireData?.fire_investable_net_worth ?? fireData?.total_net_worth ?? 0));
   const fireProjected = $derived(Number(fireData?.projected_corpus_at_target_age ?? 0));
@@ -356,6 +426,39 @@
     {/if}
   </section>
 
+  {#if pendingOrders.length > 0}
+    <section class="exec-card" aria-label="Pending Settlement Orders">
+      <div class="exec-header">
+        <div class="exec-title-group">
+          <AlertCircle size={15} class="exec-icon" />
+          <h3 class="exec-title">Pending Settlement Orders (T+1/T+2)</h3>
+          <span class="trigger-pill">{pendingOrders.length} PENDING</span>
+        </div>
+      </div>
+      <div style="display:grid;gap:0.5rem;margin-top:0.6rem;">
+        {#each pendingOrders as ord (ord.orderId)}
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:0.75rem;padding:0.55rem 0.75rem;border:1px solid var(--border-hair);border-radius:var(--radius-sm);font-size:0.82rem;">
+            <div>
+              <span class="mono" style="font-weight:600;color:{ord.side === 'SELL' ? 'var(--state-danger)' : 'var(--state-ok)'};">{ord.side}</span>
+              <span style="margin-left:0.5rem;color:var(--ink-primary);">{ord.assetName || ord.assetId}</span>
+              <span class="mono" style="margin-left:0.5rem;color:var(--ink-muted);" data-sensitive="currency">
+                {formatINR(ord.expectedAmountInr, quietMode)}
+              </span>
+            </div>
+            <button
+              type="button"
+              class="cancel-btn"
+              disabled={isOffline}
+              onclick={() => handleManualReconcile(ord.orderId)}
+            >
+              Mark Reconciled
+            </button>
+          </div>
+        {/each}
+      </div>
+    </section>
+  {/if}
+
   <!-- 3. Inline Fresh Bank Cash Router -->
   <CashRouterPanel {holdings} {netWorth} {quietMode} prefillAmount={prefillCashAmount} />
 
@@ -387,7 +490,48 @@
             {fireDelta >= 0 ? '+' : ''}{formatCompactINR(fireDelta, quietMode)}
           </span>
         </span>
+        <button
+          type="button"
+          class="cancel-btn"
+          disabled={isOffline}
+          onclick={openFireEditor}
+        >
+          {showFireEditor ? 'Close' : 'Edit Scenario'}
+        </button>
       </div>
+      {#if showFireEditor}
+        <div style="display:flex;flex-wrap:wrap;align-items:flex-end;gap:0.75rem;margin-top:0.85rem;padding-top:0.85rem;border-top:1px solid var(--border-hair);font-size:0.8rem;">
+          <label style="display:flex;flex-direction:column;gap:0.25rem;color:var(--ink-secondary);">
+            <span>Scenario</span>
+            <select bind:value={editScenarioId} style="padding:0.4rem 0.6rem;border-radius:var(--radius-sm);border:1px solid var(--border-strong);background:var(--bg-canvas);color:var(--ink-primary);">
+              {#if fireProfile?.scenarios}
+                {#each fireProfile.scenarios as sc (sc.id)}
+                  <option value={sc.id}>{sc.label} (₹{Number(sc.monthly_expense_today).toLocaleString('en-IN')}/mo)</option>
+                {/each}
+              {:else}
+                <option value="scen_1">Primary Expense Target</option>
+                <option value="scen_2">Expanded Expense Target</option>
+              {/if}
+            </select>
+          </label>
+          <label style="display:flex;flex-direction:column;gap:0.25rem;color:var(--ink-secondary);">
+            <span>SWR (%)</span>
+            <input type="number" step="0.1" bind:value={editSwr} class="mono" style="width:84px;padding:0.4rem 0.6rem;border-radius:var(--radius-sm);border:1px solid var(--border-strong);background:var(--bg-canvas);color:var(--ink-primary);" />
+          </label>
+          <label style="display:flex;flex-direction:column;gap:0.25rem;color:var(--ink-secondary);">
+            <span>Monthly SIP (₹)</span>
+            <input type="number" step="1000" bind:value={editMonthlySip} class="mono" style="width:120px;padding:0.4rem 0.6rem;border-radius:var(--radius-sm);border:1px solid var(--border-strong);background:var(--bg-canvas);color:var(--ink-primary);" />
+          </label>
+          <button
+            type="button"
+            class="confirm-init-btn"
+            disabled={savingFire || isOffline}
+            onclick={handleSaveFireProfile}
+          >
+            {savingFire ? 'Saving…' : 'Apply & Recalculate'}
+          </button>
+        </div>
+      {/if}
     {/if}
   </section>
 </div>

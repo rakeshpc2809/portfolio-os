@@ -8,8 +8,13 @@ Type=oneshot
 WorkingDirectory=/home/rakeshpc/Projects/portfolio-os
 EnvironmentFile=-/home/rakeshpc/Projects/portfolio-os/.env
 Environment=PYTHONPATH=/home/rakeshpc/Projects/portfolio-os/quant-sidecar
-ExecStart=-/home/rakeshpc/Projects/portfolio-os/quant-sidecar/.venv/bin/python quant-sidecar/scripts/gmail_cas_poller.py
+ExecStart=/home/rakeshpc/Projects/portfolio-os/quant-sidecar/.venv/bin/python quant-sidecar/scripts/gmail_cas_poller.py
 ExecStart=/home/rakeshpc/Projects/portfolio-os/scripts/backup_ledger.sh
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ReadWritePaths=/home/rakeshpc/Projects/portfolio-os/data
+UMask=0077
 StandardOutput=journal
 StandardError=journal
 SyslogIdentifier=portfolio-pc-sync

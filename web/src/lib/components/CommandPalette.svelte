@@ -10,6 +10,7 @@
     EyeOff, 
     RefreshCw, 
     FileSpreadsheet,
+    Upload,
     CornerDownLeft,
     Command
   } from '@lucide/svelte';
@@ -21,6 +22,7 @@
     onselecttab?: (tab: 'overview' | 'tax-lots' | 'rebalance') => void;
     ontogglequiet?: () => void;
     onopenlumpsum?: () => void;
+    onopencas?: () => void;
     onsync?: () => void;
     onexportitr?: () => void;
   }
@@ -32,6 +34,7 @@
     onselecttab, 
     ontogglequiet, 
     onopenlumpsum, 
+    onopencas,
     onsync, 
     onexportitr 
   }: Props = $props();
@@ -103,6 +106,13 @@
       subtitle: 'Trigger background NAV update from official AMFI daily data feeds',
       icon: RefreshCw,
       action: () => { onsync?.(); onclose?.(); }
+    },
+    {
+      id: 'action-import-cas',
+      title: 'Import CAS E-Statement',
+      subtitle: 'Upload CAMS / KFintech CAS PDF or Excel to update FIFO ledger',
+      icon: Upload,
+      action: () => { onopencas?.(); onclose?.(); }
     },
     {
       id: 'action-itr',

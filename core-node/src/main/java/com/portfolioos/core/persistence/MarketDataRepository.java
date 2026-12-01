@@ -258,6 +258,22 @@ public class MarketDataRepository {
         return result;
     }
 
+    public void saveJan2018Fmv(String assetId, BigDecimal fmv) {
+        if (dataSource == null || assetId == null || assetId.isBlank() || fmv == null || fmv.compareTo(BigDecimal.ZERO) <= 0) {
+            throw new IllegalArgumentException("Valid assetId and positive FMV are required.");
+        }
+        String sql = "INSERT OR REPLACE INTO nav_history (asset_id, nav_date, nav) VALUES (?, '2018-01-31', ?)";
+        try (Connection conn = getConnection();
+             PreparedStatement stmt = conn.prepareStatement(sql)) {
+            stmt.setString(1, assetId.trim());
+            stmt.setDouble(2, fmv.doubleValue());
+            stmt.executeUpdate();
+            invalidateTrendCache();
+        } catch (SQLException e) {
+            throw new RuntimeException("Failed to save Jan 31 2018 FMV for " + assetId, e);
+        }
+    }
+
     public Map<String, BigDecimal> getJan2018FmvMap() {
         Map<String, BigDecimal> result = new HashMap<>();
         if (dataSource == null) return result;
@@ -420,6 +436,27 @@ public class MarketDataRepository {
             System.err.println("Failed to fetch benchmark level metrics for " + targetBenchmark + ": " + e.getMessage());
         }
         return null;
+    }
+
+    public NavHistorySeriesEntry getBenchmarkSeries(String benchmarkId) {
+        if (dataSource == null) return new NavHistorySeriesEntry(List.of(), List.of());
+        String targetBenchmark = (benchmarkId != null && !benchmarkId.isBlank()) ? benchmarkId : "NIFTY_500_TRI";
+        List<Double> levels = new ArrayList<>();
+        List<String> dates = new ArrayList<>();
+        String sql = "SELECT nav_date, level FROM benchmark_history WHERE benchmark_id = ? AND level > 0 ORDER BY nav_date ASC";
+        try (Connection conn = getConnection();
+             PreparedStatement pstmt = conn.prepareStatement(sql)) {
+            pstmt.setString(1, targetBenchmark);
+            try (ResultSet rs = pstmt.executeQuery()) {
+                while (rs.next()) {
+                    dates.add(rs.getString("nav_date"));
+                    levels.add(rs.getDouble("level"));
+                }
+            }
+        } catch (SQLException e) {
+            System.err.println("Failed to fetch benchmark series for " + targetBenchmark + ": " + e.getMessage());
+        }
+        return new NavHistorySeriesEntry(levels, dates);
     }
 
     public List<NetWorthPoint> getDailyNetWorthTrend() {

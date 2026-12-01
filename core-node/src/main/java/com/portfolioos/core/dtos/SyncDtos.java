@@ -209,16 +209,6 @@ public class SyncDtos {
     }
 
     @JsonNaming(PropertyNamingStrategies.SnakeCaseStrategy.class)
-    public record DailyBriefDto(
-        String status,
-        String headline,
-        String narration,
-        boolean verified,
-        String generatedAt,
-        java.util.Map<String, Object> metrics
-    ) {}
-
-    @JsonNaming(PropertyNamingStrategies.SnakeCaseStrategy.class)
     public record DrawdownRungMetaDto(
         String tier,
         double drawdownPct,
@@ -263,7 +253,6 @@ public class SyncDtos {
         List<NetWorthPointDto> netWorthHistory,
         RebalancePlanDtos.RebalancePlanDto rebalancePlan,
         List<ReportDtos.BucketStatusDto> bucketAllocation,
-        DailyBriefDto dailyBrief,
         PolicyMetaDto policyMeta
     ) {
         public UnidirectionalSyncSnapshot(
@@ -273,22 +262,9 @@ public class SyncDtos {
             List<RadarSignalDto> radarSignals,
             List<NetWorthPointDto> netWorthHistory,
             RebalancePlanDtos.RebalancePlanDto rebalancePlan,
-            List<ReportDtos.BucketStatusDto> bucketAllocation,
-            DailyBriefDto dailyBrief
-        ) {
-            this(syncInfo, holdings, taxLots, radarSignals, netWorthHistory, rebalancePlan, bucketAllocation, dailyBrief, null);
-        }
-
-        public UnidirectionalSyncSnapshot(
-            SyncInfoDto syncInfo,
-            List<FlatHoldingDto> holdings,
-            List<FlatTaxLotDto> taxLots,
-            List<RadarSignalDto> radarSignals,
-            List<NetWorthPointDto> netWorthHistory,
-            RebalancePlanDtos.RebalancePlanDto rebalancePlan,
             List<ReportDtos.BucketStatusDto> bucketAllocation
         ) {
-            this(syncInfo, holdings, taxLots, radarSignals, netWorthHistory, rebalancePlan, bucketAllocation, null, null);
+            this(syncInfo, holdings, taxLots, radarSignals, netWorthHistory, rebalancePlan, bucketAllocation, null);
         }
 
         public UnidirectionalSyncSnapshot(
@@ -299,7 +275,7 @@ public class SyncDtos {
             List<NetWorthPointDto> netWorthHistory,
             RebalancePlanDtos.RebalancePlanDto rebalancePlan
         ) {
-            this(syncInfo, holdings, taxLots, radarSignals, netWorthHistory, rebalancePlan, java.util.Collections.emptyList(), null, null);
+            this(syncInfo, holdings, taxLots, radarSignals, netWorthHistory, rebalancePlan, java.util.Collections.emptyList(), null);
         }
     }
 }

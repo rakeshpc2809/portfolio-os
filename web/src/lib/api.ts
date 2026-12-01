@@ -1,15 +1,10 @@
 /**
  * Portfolio OS - API Client & Type Definitions
  */
+import type { components } from './api-types';
 
-export interface DailyBriefDto {
-  status: string;
-  headline: string;
-  narration: string;
-  verified: boolean;
-  generated_at?: string;
-  metrics?: Record<string, any>;
-}
+export type OpenApiSchemas = components['schemas'];
+type RawRecord = Record<string, unknown>;
 
 export interface DrawdownRungMetaDto {
   tier: string;
@@ -52,7 +47,6 @@ export interface SnapshotDto {
   holdings?: HoldingDto[];
   sync_info?: SyncInfoDto;
   quiet_mode?: boolean;
-  daily_brief?: DailyBriefDto;
   policy_meta?: PolicyMetaDto;
   is_offline_cache?: boolean;
 }
@@ -179,10 +173,25 @@ export interface RebalancePlanDto {
   };
   sell_side?: {
     total_required: number;
-    waterfall_tiers: any[];
+    waterfall_tiers: OpenApiSchemas['WaterfallTierDto'][];
     orders?: RebalanceOrderDto[];
     tax_summary?: TaxSummaryDto;
   };
+}
+
+export interface BucketFundDto {
+  fund_name: string;
+  asset_name: string;
+  name?: string;
+  isin: string;
+  asset_id: string;
+  current_value: number;
+  current_nav: number;
+  total_units: number;
+  invested_value: number;
+  unrealized_gain: number;
+  gain_pct: number;
+  [key: string]: unknown;
 }
 
 export interface BucketAllocationDto {
@@ -194,7 +203,7 @@ export interface BucketAllocationDto {
   post_rebalance_pct?: number;
   amount_allocated?: number;
   is_drifted?: boolean;
-  funds?: any[];
+  funds?: BucketFundDto[];
   fund_breakdown?: FundAllocationOrderDto[];
 }
 
@@ -210,68 +219,6 @@ export interface SyncInfoDto {
   last_sync_timestamp: string;
   stale_nav_count: number;
   ledger_hmac_verified: boolean;
-}
-
-export interface OverlapCommonStock {
-  stock_symbol: string;
-  weight_a: number;
-  weight_b: number;
-  overlap_pct: number;
-}
-
-export interface PairwiseOverlapItem {
-  fund_a?: string;
-  fund_b?: string;
-  fund_a_name: string;
-  fund_b_name: string;
-  overlap_percentage: number;
-  common_stock_count: number;
-  common_stocks?: OverlapCommonStock[];
-  date_a?: string;
-  date_b?: string;
-  date_mismatch?: boolean;
-  is_unverified_estimate?: boolean;
-}
-
-export interface OverlapReportDto {
-  status: string;
-  holding_coverage_type?: string;
-  constituent_source?: string;
-  disclosure_date?: string;
-  is_live_download?: boolean;
-  overlap_summary?: {
-    max_overlap_percentage: number;
-    fund_a_name: string;
-    fund_b_name: string;
-    threshold_breached: boolean;
-  };
-  portfolio_top_stock_concentrations?: Array<{
-    stock_symbol: string;
-    portfolio_percentage: number;
-    rupee_exposure: number;
-    is_audited: boolean;
-  }>;
-  pairwise_matrix?: PairwiseOverlapItem[];
-  pairwise_overlap?: PairwiseOverlapItem | PairwiseOverlapItem[];
-}
-
-export interface ActionRecommendationDto {
-  card_id?: string;
-  cardId?: string;
-  category: string;
-  title: string;
-  status: string;
-  severity: 'HIGH' | 'MEDIUM' | 'LOW' | 'INFO' | string;
-  summary: string;
-  detailed_rationale?: string;
-  detailedRationale?: string;
-  metrics?: Record<string, any>;
-  provenance_footer?: string;
-  provenanceFooter?: string;
-}
-
-export async function fetchActionRecommendations(): Promise<ActionRecommendationDto[]> {
-  return fetchJson<ActionRecommendationDto[]>('/rules/action-recommendations');
 }
 
 export interface UpSetStockItem {
@@ -309,6 +256,16 @@ export function setAuthToken(token: string): void {
   }
 }
 
+export class ApiError extends Error {
+  constructor(
+    message: string,
+    public readonly status: number,
+  ) {
+    super(message);
+    this.name = 'ApiError';
+  }
+}
+
 export async function fetchJson<T>(endpoint: string, options: RequestInit = {}): Promise<T> {
   const token = getAuthToken();
   const headers = new Headers(options.headers || {});
@@ -320,7 +277,7 @@ export async function fetchJson<T>(endpoint: string, options: RequestInit = {}):
   const resp = await fetch(url, { ...options, headers });
 
   if (resp.status === 401) {
-    throw new Error('Unauthorized: Invalid or missing API_AUTH_TOKEN. Please update your token in settings.');
+    throw new ApiError('Unauthorized: Invalid or missing API_AUTH_TOKEN. Please update your token in settings.', 401);
   }
 
   if (!resp.ok) {
@@ -332,7 +289,7 @@ export async function fetchJson<T>(endpoint: string, options: RequestInit = {}):
     } catch {
       // ignore
     }
-    throw new Error(errMsg);
+    throw new ApiError(errMsg, resp.status);
   }
 
   return resp.json() as Promise<T>;
@@ -340,14 +297,33 @@ export async function fetchJson<T>(endpoint: string, options: RequestInit = {}):
 
 const OFFLINE_CACHE_KEY = 'PORTFOLIO_OS_CACHED_SNAPSHOT';
 
+interface RawSnapshotPayload {
+  sync_info?: RawRecord;
+  tax_lots?: RawRecord[];
+  holdings?: RawRecord[];
+  bucket_allocation?: RawRecord[];
+  rebalance_plan?: RawRecord & {
+    buy_side?: RawRecord & { buckets?: RawRecord[] };
+    buySide?: RawRecord & { buckets?: RawRecord[] };
+    sell_side?: RawRecord & { tax_summary?: RawRecord; orders?: RebalanceOrderDto[] };
+    sellSide?: RawRecord & { taxSummary?: RawRecord; orders?: RebalanceOrderDto[] };
+    trigger?: RawRecord;
+    orders?: RebalanceOrderDto[];
+    lumpsum_allocations?: BucketAllocationDto[];
+  };
+  net_worth_history?: RawRecord[];
+  radar_signals?: OpenApiSchemas['RadarSignalDto'][];
+  policy_meta?: PolicyMetaDto;
+}
+
 /**
  * Loads and normalizes complete portfolio data across Core Node endpoints.
  */
 export async function loadDashboardData(): Promise<SnapshotDto> {
-  let snapshotRes: any = null;
+  let snapshotRes: RawSnapshotPayload | null = null;
   let isOfflineCache = false;
   try {
-    snapshotRes = await fetchJson<any>('/sync/snapshot');
+    snapshotRes = await fetchJson<RawSnapshotPayload>('/sync/snapshot');
     if (snapshotRes && typeof localStorage !== 'undefined') {
       try {
         localStorage.setItem(OFFLINE_CACHE_KEY, JSON.stringify(snapshotRes));
@@ -356,6 +332,9 @@ export async function loadDashboardData(): Promise<SnapshotDto> {
       }
     }
   } catch (err) {
+    if ((err instanceof ApiError && err.status === 401) || (err instanceof Error && err.message.startsWith('Unauthorized:'))) {
+      throw err;
+    }
     if (typeof localStorage !== 'undefined') {
       const cached = localStorage.getItem(OFFLINE_CACHE_KEY);
       if (cached) {
@@ -375,7 +354,20 @@ export async function loadDashboardData(): Promise<SnapshotDto> {
     throw new Error('Could not connect to Portfolio OS backend. Please check if portfolio-os-core is running.');
   }
 
-  const syncInfo = snapshotRes?.sync_info || {};
+  const syncInfo = (snapshotRes?.sync_info || {}) as RawRecord & {
+    current_value?: number | string;
+    total_invested?: number | string;
+    unrealized_gain?: number | string;
+    unrealized_gain_pct?: number | string;
+    generated_at?: string;
+    status?: string;
+    drawdown_status?: string;
+    last_sync_timestamp?: string;
+    stale_nav_count?: number;
+    ledger_hmac_verified?: boolean;
+    xirr_percentage?: string;
+    unallocated_cash?: number | string;
+  };
   const currentNetWorth = Number(syncInfo.current_value) || 0;
   const totalInvested = Number(syncInfo.total_invested) || 0;
   const unrealizedGain = Number(syncInfo.unrealized_gain) || (currentNetWorth - totalInvested);
@@ -383,9 +375,9 @@ export async function loadDashboardData(): Promise<SnapshotDto> {
 
   // Group tax lots by ISIN so each holding has its nested lots
   const rawTaxLots = snapshotRes?.tax_lots || [];
-  const lotsByIsin: Record<string, any[]> = {};
+  const lotsByIsin: Record<string, RawRecord[]> = {};
   for (const lot of rawTaxLots) {
-    const isin = lot.isin || lot.asset_id;
+    const isin = String(lot.isin || lot.asset_id || '');
     if (isin) {
       if (!lotsByIsin[isin]) lotsByIsin[isin] = [];
       lotsByIsin[isin].push(lot);
@@ -394,35 +386,36 @@ export async function loadDashboardData(): Promise<SnapshotDto> {
 
   // Normalize holdings & lots
   const rawHoldings = snapshotRes?.holdings || [];
-  const normalizedHoldings: HoldingDto[] = rawHoldings.map((h: any) => {
-    const isin = h.isin || h.asset_id || '';
-    const name = h.asset_name || h.fund_name || isin;
-    const bucket = h.category || h.asset_bucket || 'EQUITY_CORE';
+  const normalizedHoldings: HoldingDto[] = rawHoldings.map((h: RawRecord) => {
+    const isin = String(h.isin || h.asset_id || '');
+    const name = String(h.asset_name || h.fund_name || isin);
+    const bucket = String(h.category || h.asset_bucket || 'EQUITY_CORE');
     const cVal = Number(h.current_value) || 0;
     const cBasis = Number(h.invested_value) || 0;
     const uGain = Number(h.unrealized_gain) || (cVal - cBasis);
     const uGainPct = Number(h.unrealized_gain_pct) || (cBasis > 0 ? (uGain / cBasis) * 100 : 0);
     const currentNav = Number(h.current_nav || 0);
 
-    const holdingLots = (h.lots && h.lots.length > 0) ? h.lots : (lotsByIsin[isin] || []);
+    const holdingLots = (Array.isArray(h.lots) && h.lots.length > 0 ? h.lots : (lotsByIsin[isin] || [])) as RawRecord[];
 
-    const lots: LotDto[] = holdingLots.map((l: any, idx: number) => {
+    const lots: LotDto[] = holdingLots.map((l: RawRecord, idx: number) => {
       const u = Number(l.remaining_units ?? l.units ?? 0);
       const cNav = Number(l.cost_per_unit ?? l.cost_nav ?? 0);
       const basis = Number(l.total_cost_basis ?? l.cost_basis ?? (u * cNav));
       const val = Number(l.current_value ?? (currentNav > 0 ? u * currentNav : basis));
       const gain = Number(l.unrealized_gain ?? l.realized_or_unrealized_gain ?? (val - basis));
+      const taxClass = typeof l.tax_classification === 'string' ? l.tax_classification : '';
 
       return {
-        lot_id: l.lot_id || `${isin}-${l.buy_date || l.acquisition_date || idx}-${u}`,
-        acquisition_date: l.acquisition_date || l.buy_date || '',
+        lot_id: String(l.lot_id || `${isin}-${l.buy_date || l.acquisition_date || idx}-${u}`),
+        acquisition_date: String(l.acquisition_date || l.buy_date || ''),
         units: u,
         cost_nav: cNav,
         cost_basis: basis,
         current_value: val,
         realized_or_unrealized_gain: gain,
-        tax_term: (l.is_ltcg || l.is_long_term || l.tax_classification?.includes('LTCG')) ? 'LONG_TERM' : 'SHORT_TERM',
-        tax_classification: l.tax_classification || '',
+        tax_term: (l.is_ltcg || l.is_long_term || taxClass.includes('LTCG')) ? 'LONG_TERM' : 'SHORT_TERM',
+        tax_classification: taxClass,
         is_grandfathered: Boolean(l.grandfathered_nav),
         fmv_2018: l.grandfathered_nav ? Number(l.grandfathered_nav) : undefined,
         holding_period_days: Number(l.holding_days ?? l.holding_period_days ?? 0),
@@ -439,7 +432,7 @@ export async function loadDashboardData(): Promise<SnapshotDto> {
       bucket: bucket,
       current_units: Number(h.total_units || 0),
       current_nav: currentNav || lots[0]?.cost_nav || 0,
-      nav_date: h.nav_date || syncInfo.generated_at?.split('T')?.[0] || '2026-10-24',
+      nav_date: String(h.nav_date || syncInfo.generated_at?.split('T')?.[0] || '2026-10-24'),
       current_value: cVal,
       cost_basis: cBasis,
       unrealized_gain: uGain,
@@ -455,13 +448,15 @@ export async function loadDashboardData(): Promise<SnapshotDto> {
 
   // Normalize buckets
   const rawBuckets = snapshotRes?.bucket_allocation || [];
-  const normalizedBuckets: BucketAllocationDto[] = rawBuckets.map((b: any) => {
+  const normalizedBuckets: BucketAllocationDto[] = rawBuckets.map((b: RawRecord) => {
     const rawBucketName = String(b.bucket || '');
-    let funds = (b.funds || []).map((f: any) => ({
+    const rawFunds = Array.isArray(b.funds) ? (b.funds as RawRecord[]) : [];
+    let funds: BucketFundDto[] = rawFunds.map((f: RawRecord) => ({
       ...f,
-      fund_name: f.fund_name || f.asset_name || f.name || f.isin,
-      asset_name: f.fund_name || f.asset_name || f.name || f.isin,
-      isin: f.isin || f.asset_id,
+      fund_name: String(f.fund_name || f.asset_name || f.name || f.isin || ''),
+      asset_name: String(f.fund_name || f.asset_name || f.name || f.isin || ''),
+      isin: String(f.isin || f.asset_id || ''),
+      asset_id: String(f.asset_id || f.isin || ''),
       current_value: Number(f.current_value || f.value || 0),
       current_nav: Number(f.current_nav || f.nav || 0),
       total_units: Number(f.total_units || f.units || 0),
@@ -487,6 +482,7 @@ export async function loadDashboardData(): Promise<SnapshotDto> {
         fund_name: h.asset_name,
         asset_name: h.asset_name,
         isin: h.isin,
+        asset_id: h.asset_id,
         current_value: h.current_value,
         current_nav: h.current_nav,
         total_units: h.current_units,
@@ -510,15 +506,15 @@ export async function loadDashboardData(): Promise<SnapshotDto> {
   // Rebalance plan with normalized buy-side buckets & fund breakdowns
   const rawBuyBuckets = snapshotRes?.rebalance_plan?.buy_side?.buckets || [];
   const normalizedBuyBuckets: BucketAllocationDto[] = rawBuyBuckets.length > 0
-    ? rawBuyBuckets.map((b: any) => ({
-        bucket: b.bucket || '',
+    ? rawBuyBuckets.map((b: RawRecord) => ({
+        bucket: String(b.bucket || ''),
         target_pct: Number(b.target_pct || 0),
         current_pct: Number(b.current_pct || 0),
         post_pct: Number(b.post_rebalance_pct ?? b.post_pct ?? b.target_pct ?? 0),
         amount_allocated: Number(b.amount_allocated || 0),
-        fund_breakdown: (b.fund_breakdown || []).map((f: any) => ({
-          fund_id: f.fund_id || f.isin || '',
-          fund_name: f.fund_name || f.name || '',
+        fund_breakdown: (Array.isArray(b.fund_breakdown) ? (b.fund_breakdown as RawRecord[]) : []).map((f: RawRecord) => ({
+          fund_id: String(f.fund_id || f.isin || ''),
+          fund_name: String(f.fund_name || f.name || ''),
           amount: Number(f.amount || 0),
           current_pct: Number(f.current_pct || 0),
           post_pct: Number(f.post_pct || 0),
@@ -528,19 +524,19 @@ export async function loadDashboardData(): Promise<SnapshotDto> {
       }))
     : normalizedBuckets;
 
-  const rawPlan = snapshotRes?.rebalance_plan || {};
-  const rawTaxSummary = rawPlan?.sell_side?.tax_summary || rawPlan?.sellSide?.taxSummary || {};
-  const rawTrigger = rawPlan?.trigger || {};
+  const rawPlan = (snapshotRes?.rebalance_plan || {}) as NonNullable<RawSnapshotPayload['rebalance_plan']>;
+  const rawTaxSummary = (rawPlan?.sell_side?.tax_summary || rawPlan?.sellSide?.taxSummary || {}) as RawRecord;
+  const rawTrigger = (rawPlan?.trigger || {}) as RawRecord;
   const rawSellOrders = rawPlan.orders || rawPlan?.sell_side?.orders || rawPlan?.sellSide?.orders || [];
   const rebalancePlan: RebalancePlanDto = {
-    ...rawPlan,
-    plan_id: rawPlan.plan_id || rawPlan.planId,
-    plan_digest: rawPlan.plan_digest || rawPlan.planDigest,
+    ...(rawPlan as unknown as Partial<RebalancePlanDto>),
+    plan_id: String(rawPlan.plan_id || rawPlan.planId || ''),
+    plan_digest: String(rawPlan.plan_digest || rawPlan.planDigest || ''),
     trigger: {
-      ...rawTrigger,
-      trigger_type: rawTrigger.trigger_type || rawTrigger.type || 'SCHEDULED',
-      reason_code: rawTrigger.reason_code || rawTrigger.reasonCode || 'IN_BAND',
-      reason_label: rawTrigger.reason_label || rawTrigger.reasonLabel || 'All Buckets Within Target Bands'
+      ...(rawTrigger as unknown as Partial<RebalancePlanDto['trigger']>),
+      trigger_type: String(rawTrigger.trigger_type || rawTrigger.type || 'SCHEDULED'),
+      reason_code: String(rawTrigger.reason_code || rawTrigger.reasonCode || 'IN_BAND'),
+      reason_label: String(rawTrigger.reason_label || rawTrigger.reasonLabel || 'All Buckets Within Target Bands')
     },
     summary: {
       net_worth: currentNetWorth,
@@ -551,14 +547,16 @@ export async function loadDashboardData(): Promise<SnapshotDto> {
     },
     orders: rawSellOrders,
     buckets: normalizedBuckets,
-    lumpsum_allocations: rawPlan.lumpsum_allocations || rawPlan?.buy_side?.buckets || rawPlan?.buySide?.buckets || [],
+    lumpsum_allocations: rawPlan.lumpsum_allocations || ((rawPlan?.buy_side?.buckets || rawPlan?.buySide?.buckets || []) as unknown as BucketAllocationDto[]),
     buy_side: rawPlan?.buy_side ? {
-      ...rawPlan.buy_side,
+      total_to_invest: Number(rawPlan.buy_side.total_to_invest ?? 0),
+      is_manual_lumpsum: Boolean(rawPlan.buy_side.is_manual_lumpsum),
       cash_overflow_inr: Number(rawPlan.buy_side.cash_overflow_inr ?? rawPlan.buy_side.cashOverflowInr ?? 0),
       buckets: normalizedBuyBuckets
     } : undefined,
     sell_side: rawPlan?.sell_side ? {
-      ...rawPlan.sell_side,
+      total_required: Number(rawPlan.sell_side.total_required ?? 0),
+      waterfall_tiers: (Array.isArray(rawPlan.sell_side.waterfall_tiers) ? rawPlan.sell_side.waterfall_tiers : []) as OpenApiSchemas['WaterfallTierDto'][],
       orders: rawSellOrders,
       tax_summary: {
         total_tax_estimate: Number(rawTaxSummary.total_tax_estimate ?? rawTaxSummary.totalTaxEstimate ?? 0),
@@ -573,9 +571,9 @@ export async function loadDashboardData(): Promise<SnapshotDto> {
 
   // Trend data from unified snapshot
   const history = snapshotRes?.net_worth_history || [];
-  const trendDates = history.length > 0 ? history.map((p: any) => p.date) : [syncInfo.generated_at?.split('T')?.[0] || '2026-10-24'];
-  const trendValues = history.length > 0 ? history.map((p: any) => p.valuation) : [currentNetWorth];
-  const trendInvested = history.length > 0 ? history.map((p: any) => p.invested) : [totalInvested];
+  const trendDates = history.length > 0 ? history.map((p: RawRecord) => String(p.date ?? '')) : [syncInfo.generated_at?.split('T')?.[0] || '2026-10-24'];
+  const trendValues = history.length > 0 ? history.map((p: RawRecord) => Number(p.valuation ?? 0)) : [currentNetWorth];
+  const trendInvested = history.length > 0 ? history.map((p: RawRecord) => Number(p.invested ?? 0)) : [totalInvested];
 
   return {
     generated_at: syncInfo.generated_at || new Date().toISOString(),
@@ -606,7 +604,6 @@ export async function loadDashboardData(): Promise<SnapshotDto> {
       ledger_hmac_verified: Boolean(syncInfo.ledger_hmac_verified)
     },
     quiet_mode: Boolean(syncInfo.quiet_mode),
-    daily_brief: snapshotRes?.daily_brief || undefined,
     policy_meta: snapshotRes?.policy_meta || undefined,
     is_offline_cache: isOfflineCache
   };
@@ -640,56 +637,148 @@ export async function confirmRebalanceExecution(
   return { status: 'OK', plan };
 }
 
-export interface FactorBenchmarkMetric {
-  isin: string;
-  fundName: string;
-  benchmarkId: string;
-  benchmarkName: string;
-  beta: number;
-  trackingErrorPct: number;
-  alphaPct: number;
-  informationRatio: number;
-  outperformancePct: number;
-  sampleStatus: string;
-  sampleDays: number;
+export interface ReconciliationAssetResult {
+  assetId: string;
+  isMatched: boolean;
+  calculatedUnits: number;
+  declaredUnits: number;
+  delta: number;
 }
 
-export interface FactorBenchmarksResponse {
+export interface BackupStatusDto {
   status: string;
-  as_of: string;
-  count: number;
-  factors: FactorBenchmarkMetric[];
+  lastBackupAt: string | null;
+  latestFile: string | null;
+  backupCount: number;
+  encrypted: boolean;
 }
 
-export async function fetchFactorBenchmarks(): Promise<FactorBenchmarksResponse> {
-  const token = getAuthToken();
-  const headers = new Headers();
-  if (token) headers.set('X-Api-Auth-Token', token);
-  const resp = await fetch('/api/v1/analytics/factor-benchmarks', { headers });
-  if (!resp.ok) {
-    throw new Error(`Failed to fetch factor benchmarks: ${resp.statusText}`);
-  }
-  const data = await resp.json();
-  const rawList = Array.isArray(data?.factors) ? data.factors : [];
-  const factors: FactorBenchmarkMetric[] = rawList.map((f: any) => ({
-    isin: String(f.isin || ''),
-    fundName: String(f.fundName || f.fund_name || ''),
-    benchmarkId: String(f.benchmarkId || f.benchmark_id || 'NIFTY_500_TRI'),
-    benchmarkName: String(f.benchmarkName || f.benchmark_name || 'Standard Factor Benchmark'),
-    beta: Number(f.beta ?? 1.0),
-    trackingErrorPct: Number(f.trackingErrorPct ?? f.tracking_error_pct ?? 0),
-    alphaPct: Number(f.alphaPct ?? f.alpha_pct ?? 0),
-    informationRatio: Number(f.informationRatio ?? f.information_ratio ?? 0),
-    outperformancePct: Number(f.outperformancePct ?? f.outperformance_pct ?? 0),
-    sampleStatus: String(f.sampleStatus || f.sample_status || 'PROVISIONAL'),
-    sampleDays: Number(f.sampleDays ?? f.sample_days ?? 0),
-  }));
-  return {
-    status: data?.status || 'OK',
-    as_of: data?.as_of || '',
-    count: factors.length,
-    factors
-  };
+export async function fetchBackupStatus(): Promise<BackupStatusDto> {
+  return fetchJson<BackupStatusDto>('/backup/status');
+}
+
+export interface LossCarryForwardEntry {
+  fy: string;
+  stclBroughtForward: number;
+  ltclBroughtForward: number;
+  updatedAt: string;
+}
+
+export async function fetchLossCarryForwards(): Promise<LossCarryForwardEntry[]> {
+  return fetchJson<LossCarryForwardEntry[]>('/tax/loss-carry-forward');
+}
+
+export async function saveLossCarryForward(
+  fy: string,
+  stclBroughtForward: number,
+  ltclBroughtForward: number,
+): Promise<LossCarryForwardEntry> {
+  return fetchJson<LossCarryForwardEntry>('/tax/loss-carry-forward', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ fy, stclBroughtForward, ltclBroughtForward }),
+  });
+}
+
+export interface PendingRebalanceOrder {
+  orderId: string;
+  planId: string;
+  assetId: string;
+  assetName: string;
+  side: 'BUY' | 'SELL' | string;
+  expectedAmountInr: number;
+  status: string;
+  createdAt: string;
+  settledAt: string | null;
+  settledUnits: number | null;
+  settledNav: number | null;
+}
+
+export async function fetchPendingOrders(includeSettled = false): Promise<PendingRebalanceOrder[]> {
+  return fetchJson<PendingRebalanceOrder[]>(`/sync/orders/pending?includeSettled=${includeSettled}`);
+}
+
+export async function reconcilePendingOrder(
+  orderId: string,
+  settledUnits?: number,
+  settledNav?: number,
+): Promise<{ status: string; orderId: string }> {
+  return fetchJson<{ status: string; orderId: string }>(`/sync/orders/${encodeURIComponent(orderId)}/reconcile`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ settledUnits: settledUnits ?? null, settledNav: settledNav ?? null }),
+  });
+}
+
+export interface ManualEventPayload {
+  assetId: string;
+  assetName?: string;
+  isin?: string;
+  folioNo?: string;
+  eventType: 'ACQUISITION' | 'DISPOSAL' | 'BONUS' | 'SPLIT';
+  eventDate: string;
+  units: number;
+  pricePerUnit: number;
+  grossAmount?: number;
+}
+
+export async function submitManualEvent(payload: ManualEventPayload): Promise<{ status: string; eventId: string }> {
+  return fetchJson<{ status: string; eventId: string }>('/statements/manual-event', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  });
+}
+
+export async function saveFmv2018(isin: string, fmv: number): Promise<{ status: string; isin: string; fmv: number }> {
+  return fetchJson<{ status: string; isin: string; fmv: number }>('/statements/fmv-2018', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ isin, fmv }),
+  });
+}
+
+export interface BenchmarkSeriesDto {
+  status: string;
+  benchmark_id: string;
+  dates: string[];
+  levels: number[];
+}
+
+export async function fetchBenchmarkSeries(id = 'NIFTY_500_TRI'): Promise<BenchmarkSeriesDto> {
+  return fetchJson<BenchmarkSeriesDto>(`/analytics/benchmark-series?id=${encodeURIComponent(id)}`);
+}
+
+export interface FireProfileScenario {
+  id: string;
+  label: string;
+  monthly_expense_today: number;
+  active: boolean;
+}
+
+export interface FireProfileDto {
+  swr_percent: number;
+  monthly_contribution: number;
+  real_return_rate_pct: number;
+  target_retirement_age: number;
+  scenarios: FireProfileScenario[];
+}
+
+export async function fetchFireProfile(): Promise<FireProfileDto> {
+  return fetchJson<FireProfileDto>('/fire/profile');
+}
+
+export async function updateFireProfile(payload: {
+  activeScenarioId?: string;
+  swrPercent?: number;
+  monthlyContribution?: number;
+  realReturnRatePct?: number;
+}): Promise<Record<string, unknown>> {
+  return fetchJson<Record<string, unknown>>('/fire/profile', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  });
 }
 
 export interface CombinedBenchmarkAnalyticsDto {

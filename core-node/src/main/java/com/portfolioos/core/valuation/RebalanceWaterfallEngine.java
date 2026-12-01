@@ -738,6 +738,11 @@ public class RebalanceWaterfallEngine {
         };
     }
 
+    private static String folioAssetKey(Lot l) {
+        String folio = l.folioNo() != null ? l.folioNo().trim() : "";
+        return folio + "::" + l.assetId();
+    }
+
     // --- Strategy Implementations ---
 
     private static class LegacyTierStrategy implements WaterfallTierStrategy {
@@ -746,10 +751,10 @@ public class RebalanceWaterfallEngine {
 
         @Override
         public List<Lot> selectLots(List<Lot> legacyLots, List<Lot> coreLots, Map<String, BigDecimal> navMap, LocalDate today, TaxRulesConfig rules) {
-            // RTA FIFO Compliance (F1): Group legacy lots by scheme and preserve chronological FIFO prefix.
+            // RTA FIFO Compliance (F1, Section 45(2A)): Group legacy lots by (folioNo, assetId) and preserve chronological FIFO prefix.
             Map<String, List<Lot>> byScheme = new HashMap<>();
             for (Lot l : legacyLots) {
-                byScheme.computeIfAbsent(l.assetId(), k -> new ArrayList<>()).add(l);
+                byScheme.computeIfAbsent(folioAssetKey(l), k -> new ArrayList<>()).add(l);
             }
             List<Lot> fifoLegacy = new ArrayList<>();
             for (List<Lot> schemeLots : byScheme.values()) {
@@ -848,12 +853,12 @@ public class RebalanceWaterfallEngine {
         @Override
         public List<Lot> selectLots(List<Lot> legacyLots, List<Lot> coreLots, Map<String, BigDecimal> navMap, LocalDate today, TaxRulesConfig rules) {
             List<Lot> eligibleCore = filterOverweightCoreLots(coreLots, navMap, today);
-            // RTA FIFO Compliance (F1): A lot in a scheme is only redeemable for loss harvesting if ALL older lots
-            // in that same scheme are also loss-making (i.e. an unbroken prefix of the scheme's FIFO queue).
+            // RTA FIFO Compliance (F1, Section 45(2A)): A lot in a (folioNo, assetId) queue is only redeemable for loss harvesting
+            // if ALL older lots in that same (folioNo, assetId) queue are also loss-making.
             List<Lot> fifoLossPrefix = new ArrayList<>();
             Map<String, List<Lot>> byScheme = new HashMap<>();
             for (Lot l : eligibleCore) {
-                byScheme.computeIfAbsent(l.assetId(), k -> new ArrayList<>()).add(l);
+                byScheme.computeIfAbsent(folioAssetKey(l), k -> new ArrayList<>()).add(l);
             }
             for (List<Lot> schemeLots : byScheme.values()) {
                 schemeLots.sort(Comparator.comparing(Lot::acquisitionDate).thenComparing(Lot::lotId));
@@ -909,11 +914,11 @@ public class RebalanceWaterfallEngine {
         boolean requireLtcg
     ) {
         List<Lot> eligibleCore = filterOverweightCoreLots(coreLots, navMap, today);
-        // RTA FIFO Compliance (F1): Within each scheme, lots MUST be consumed in strict acquisitionDate ASC order.
-        // Never sort lots within the same scheme by gain per unit!
+        // RTA FIFO Compliance (F1, Section 45(2A)): Within each (folioNo, assetId), lots MUST be consumed in strict acquisitionDate ASC order.
+        // Never sort lots within the same folio+scheme by gain per unit!
         Map<String, List<Lot>> byScheme = new HashMap<>();
         for (Lot l : eligibleCore) {
-            byScheme.computeIfAbsent(l.assetId(), k -> new ArrayList<>()).add(l);
+            byScheme.computeIfAbsent(folioAssetKey(l), k -> new ArrayList<>()).add(l);
         }
         List<Lot> fifoOrdered = new ArrayList<>();
         for (List<Lot> schemeLots : byScheme.values()) {

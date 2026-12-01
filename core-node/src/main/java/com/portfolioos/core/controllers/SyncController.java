@@ -382,11 +382,10 @@ public class SyncController {
             .filter(s -> "WARNING".equalsIgnoreCase(s.severity()) || "CRITICAL".equalsIgnoreCase(s.severity()))
             .toList();
 
-        DailyBriefDto dailyBrief = loadDailyBriefCache(BigDecimal.valueOf(syncInfo.currentValue()));
         PolicyMetaDto policyMeta = buildPolicyMeta(com.portfolioos.core.rules.BucketConfigLoader.loadV24Config());
 
         return ResponseEntity.ok(new UnidirectionalSyncSnapshot(
-            syncInfo, holdings, taxLots, filteredSignals, netWorthHistory, rebalancePlan, bucketAllocation, dailyBrief, policyMeta
+            syncInfo, holdings, taxLots, filteredSignals, netWorthHistory, rebalancePlan, bucketAllocation, policyMeta
         ));
     }
 
@@ -430,10 +429,6 @@ public class SyncController {
             rungs,
             bucketMap
         );
-    }
-
-    private DailyBriefDto loadDailyBriefCache(BigDecimal currentNetWorth) {
-        return null;
     }
 
     @GetMapping("/rebalance/plan")
@@ -513,7 +508,7 @@ public class SyncController {
         return ResponseEntity.ok(plan);
     }
 
-    @PostMapping({"/rebalance/simulate-lumpsum", "/sync/rebalance/simulate-lumpsum", "/portfolio/simulate-lumpsum"})
+    @PostMapping("/rebalance/simulate-lumpsum")
     public ResponseEntity<com.portfolioos.core.dtos.RebalancePlanDtos.RebalancePlanDto> simulateLumpsum(
         @RequestBody Map<String, Object> req
     ) {
@@ -553,9 +548,41 @@ public class SyncController {
         ));
     }
 
-    @GetMapping({"/config/bucket-targets", "/sync/config/bucket-targets"})
+    @GetMapping("/config/bucket-targets")
     public ResponseEntity<com.portfolioos.core.rules.BucketConfigLoader.BucketRulesConfig> getBucketTargets() {
         return ResponseEntity.ok(com.portfolioos.core.rules.BucketConfigLoader.loadConfig());
+    }
+
+    @GetMapping("/orders/pending")
+    public ResponseEntity<List<com.portfolioos.core.persistence.TriggerHistoryRepository.PendingRebalanceOrder>> getPendingOrders(
+        @RequestParam(value = "includeSettled", defaultValue = "false") boolean includeSettled
+    ) {
+        if (triggerHistoryRepository == null) {
+            return ResponseEntity.ok(List.of());
+        }
+        return ResponseEntity.ok(triggerHistoryRepository.getPendingOrders(includeSettled));
+    }
+
+    public record ReconcileOrderRequest(
+        BigDecimal settledUnits,
+        BigDecimal settledNav
+    ) {}
+
+    @PostMapping("/orders/{orderId}/reconcile")
+    public ResponseEntity<?> reconcilePendingOrder(
+        @PathVariable("orderId") String orderId,
+        @RequestBody(required = false) ReconcileOrderRequest req
+    ) {
+        if (triggerHistoryRepository == null) {
+            return ResponseEntity.status(503).body(Map.of("error", "TriggerHistoryRepository not configured"));
+        }
+        BigDecimal units = req != null ? req.settledUnits() : null;
+        BigDecimal nav = req != null ? req.settledNav() : null;
+        boolean updated = triggerHistoryRepository.markOrderReconciled(orderId, units, nav);
+        if (!updated) {
+            return ResponseEntity.notFound().build();
+        }
+        return ResponseEntity.ok(Map.of("status", "RECONCILED", "orderId", orderId));
     }
 }
 

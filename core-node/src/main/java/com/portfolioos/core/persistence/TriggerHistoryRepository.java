@@ -154,6 +154,29 @@ public class TriggerHistoryRepository {
                 "  UNIQUE (run_year, run_month)" +
                 ")"
             );
+            stmt.execute(
+                "CREATE TABLE IF NOT EXISTS loss_carry_forward (" +
+                "  fy TEXT PRIMARY KEY," +
+                "  stcl_brought_forward REAL NOT NULL DEFAULT 0.0," +
+                "  ltcl_brought_forward REAL NOT NULL DEFAULT 0.0," +
+                "  updated_at TEXT NOT NULL" +
+                ")"
+            );
+            stmt.execute(
+                "CREATE TABLE IF NOT EXISTS pending_rebalance_orders (" +
+                "  order_id TEXT PRIMARY KEY," +
+                "  plan_id TEXT NOT NULL," +
+                "  asset_id TEXT NOT NULL," +
+                "  asset_name TEXT," +
+                "  side TEXT NOT NULL," +
+                "  expected_amount_inr REAL NOT NULL," +
+                "  status TEXT NOT NULL DEFAULT 'PENDING_SETTLEMENT'," +
+                "  created_at TEXT NOT NULL," +
+                "  settled_at TEXT," +
+                "  settled_units REAL," +
+                "  settled_nav REAL" +
+                ")"
+            );
         } catch (SQLException e) {
             throw new RuntimeException("Failed to initialize rebalance_trigger_history schema", e);
         }
@@ -438,6 +461,191 @@ public class TriggerHistoryRepository {
         }
     }
 
+    public record LossCarryForwardEntry(
+        String fy,
+        BigDecimal stclBroughtForward,
+        BigDecimal ltclBroughtForward,
+        String updatedAt
+    ) {}
+
+    public void saveLossCarryForward(String fy, BigDecimal stclBroughtForward, BigDecimal ltclBroughtForward) {
+        if (readOnly) {
+            throw new UnsupportedOperationException("Cannot call saveLossCarryForward() on read-only repository view");
+        }
+        String sql = "INSERT OR REPLACE INTO loss_carry_forward (fy, stcl_brought_forward, ltcl_brought_forward, updated_at) VALUES (?, ?, ?, ?)";
+        try (Connection conn = getConnection();
+             PreparedStatement stmt = conn.prepareStatement(sql)) {
+            stmt.setString(1, fy);
+            stmt.setDouble(2, stclBroughtForward != null ? stclBroughtForward.max(BigDecimal.ZERO).doubleValue() : 0.0);
+            stmt.setDouble(3, ltclBroughtForward != null ? ltclBroughtForward.max(BigDecimal.ZERO).doubleValue() : 0.0);
+            stmt.setString(4, LocalDateTime.now().format(ISO_FORMATTER));
+            stmt.executeUpdate();
+        } catch (SQLException e) {
+            throw new RuntimeException("Failed to save Sec 74 loss carry-forward for FY " + fy, e);
+        }
+    }
+
+    public Optional<LossCarryForwardEntry> getLossCarryForward(String fy) {
+        if (fy == null || fy.isBlank()) return Optional.empty();
+        String sql = "SELECT fy, stcl_brought_forward, ltcl_brought_forward, updated_at FROM loss_carry_forward WHERE fy = ?";
+        try (Connection conn = getConnection();
+             PreparedStatement stmt = conn.prepareStatement(sql)) {
+            stmt.setString(1, fy);
+            try (ResultSet rs = stmt.executeQuery()) {
+                if (rs.next()) {
+                    return Optional.of(new LossCarryForwardEntry(
+                        rs.getString("fy"),
+                        BigDecimal.valueOf(rs.getDouble("stcl_brought_forward")),
+                        BigDecimal.valueOf(rs.getDouble("ltcl_brought_forward")),
+                        rs.getString("updated_at")
+                    ));
+                }
+            }
+            return Optional.empty();
+        } catch (SQLException e) {
+            return Optional.empty();
+        }
+    }
+
+    public java.util.List<LossCarryForwardEntry> getAllLossCarryForwards() {
+        java.util.List<LossCarryForwardEntry> list = new java.util.ArrayList<>();
+        String sql = "SELECT fy, stcl_brought_forward, ltcl_brought_forward, updated_at FROM loss_carry_forward ORDER BY fy DESC";
+        try (Connection conn = getConnection();
+             PreparedStatement stmt = conn.prepareStatement(sql);
+             ResultSet rs = stmt.executeQuery()) {
+            while (rs.next()) {
+                list.add(new LossCarryForwardEntry(
+                    rs.getString("fy"),
+                    BigDecimal.valueOf(rs.getDouble("stcl_brought_forward")),
+                    BigDecimal.valueOf(rs.getDouble("ltcl_brought_forward")),
+                    rs.getString("updated_at")
+                ));
+            }
+        } catch (SQLException ignored) {}
+        return list;
+    }
+
+    public record PendingRebalanceOrder(
+        String orderId,
+        String planId,
+        String assetId,
+        String assetName,
+        String side,
+        BigDecimal expectedAmountInr,
+        String status,
+        String createdAt,
+        String settledAt,
+        BigDecimal settledUnits,
+        BigDecimal settledNav
+    ) {}
+
+    public void recordPendingOrder(
+        String orderId,
+        String planId,
+        String assetId,
+        String assetName,
+        String side,
+        BigDecimal expectedAmountInr
+    ) {
+        if (readOnly) return;
+        String sql = "INSERT OR IGNORE INTO pending_rebalance_orders " +
+                     "(order_id, plan_id, asset_id, asset_name, side, expected_amount_inr, status, created_at) " +
+                     "VALUES (?, ?, ?, ?, ?, ?, 'PENDING_SETTLEMENT', ?)";
+        try (Connection conn = getConnection();
+             PreparedStatement stmt = conn.prepareStatement(sql)) {
+            stmt.setString(1, orderId);
+            stmt.setString(2, planId);
+            stmt.setString(3, assetId);
+            stmt.setString(4, assetName != null ? assetName : assetId);
+            stmt.setString(5, side);
+            stmt.setDouble(6, expectedAmountInr != null ? expectedAmountInr.doubleValue() : 0.0);
+            stmt.setString(7, LocalDateTime.now().format(ISO_FORMATTER));
+            stmt.executeUpdate();
+        } catch (SQLException e) {
+            throw new RuntimeException("Failed to record pending rebalance order", e);
+        }
+    }
+
+    public java.util.List<PendingRebalanceOrder> getPendingOrders(boolean includeSettled) {
+        java.util.List<PendingRebalanceOrder> list = new java.util.ArrayList<>();
+        String sql = includeSettled
+            ? "SELECT * FROM pending_rebalance_orders ORDER BY created_at DESC LIMIT 100"
+            : "SELECT * FROM pending_rebalance_orders WHERE status = 'PENDING_SETTLEMENT' ORDER BY created_at DESC";
+        try (Connection conn = getConnection();
+             PreparedStatement stmt = conn.prepareStatement(sql);
+             ResultSet rs = stmt.executeQuery()) {
+            while (rs.next()) {
+                double u = rs.getDouble("settled_units");
+                BigDecimal settledUnits = rs.wasNull() ? null : BigDecimal.valueOf(u);
+                double n = rs.getDouble("settled_nav");
+                BigDecimal settledNav = rs.wasNull() ? null : BigDecimal.valueOf(n);
+                list.add(new PendingRebalanceOrder(
+                    rs.getString("order_id"),
+                    rs.getString("plan_id"),
+                    rs.getString("asset_id"),
+                    rs.getString("asset_name"),
+                    rs.getString("side"),
+                    BigDecimal.valueOf(rs.getDouble("expected_amount_inr")),
+                    rs.getString("status"),
+                    rs.getString("created_at"),
+                    rs.getString("settled_at"),
+                    settledUnits,
+                    settledNav
+                ));
+            }
+        } catch (SQLException ignored) {}
+        return list;
+    }
+
+    public boolean markOrderReconciled(String orderId, BigDecimal settledUnits, BigDecimal settledNav) {
+        if (readOnly) {
+            throw new UnsupportedOperationException("Cannot call markOrderReconciled() on read-only repository view");
+        }
+        String sql = "UPDATE pending_rebalance_orders SET status = 'RECONCILED', settled_at = ?, settled_units = ?, settled_nav = ? WHERE order_id = ?";
+        try (Connection conn = getConnection();
+             PreparedStatement stmt = conn.prepareStatement(sql)) {
+            stmt.setString(1, LocalDateTime.now().format(ISO_FORMATTER));
+            if (settledUnits != null) stmt.setDouble(2, settledUnits.doubleValue()); else stmt.setNull(2, java.sql.Types.REAL);
+            if (settledNav != null) stmt.setDouble(3, settledNav.doubleValue()); else stmt.setNull(3, java.sql.Types.REAL);
+            stmt.setString(4, orderId);
+            return stmt.executeUpdate() > 0;
+        } catch (SQLException e) {
+            throw new RuntimeException("Failed to mark order reconciled: " + orderId, e);
+        }
+    }
+
+    public int reconcileOrdersWithEvents(java.util.List<com.portfolioos.core.model.TaxEvent> events) {
+        if (readOnly || events == null || events.isEmpty()) return 0;
+        java.util.List<PendingRebalanceOrder> pending = getPendingOrders(false);
+        if (pending.isEmpty()) return 0;
+        int matchedCount = 0;
+        for (PendingRebalanceOrder order : pending) {
+            java.time.LocalDate orderDate;
+            try {
+                orderDate = LocalDateTime.parse(order.createdAt(), ISO_FORMATTER).toLocalDate();
+            } catch (Exception e) {
+                orderDate = java.time.LocalDate.now().minusDays(7);
+            }
+            for (var ev : events) {
+                if (ev.assetId() == null || !ev.assetId().equalsIgnoreCase(order.assetId())) continue;
+                boolean sideMatch = ("BUY".equalsIgnoreCase(order.side()) && ev.eventType() == com.portfolioos.core.model.EventType.ACQUISITION)
+                    || ("SELL".equalsIgnoreCase(order.side()) && ev.eventType() == com.portfolioos.core.model.EventType.DISPOSAL);
+                if (!sideMatch) continue;
+                if (ev.eventDate() != null && ev.eventDate().isBefore(orderDate.minusDays(1))) continue;
+                if (ev.grossAmount() != null && order.expectedAmountInr().compareTo(BigDecimal.ZERO) > 0) {
+                    BigDecimal diff = ev.grossAmount().subtract(order.expectedAmountInr()).abs();
+                    BigDecimal tol = order.expectedAmountInr().multiply(new BigDecimal("0.05")).max(new BigDecimal("10.0"));
+                    if (diff.compareTo(tol) <= 0) {
+                        markOrderReconciled(order.orderId(), ev.units(), ev.pricePerUnit());
+                        matchedCount++;
+                        break;
+                    }
+                }
+            }
+        }
+        return matchedCount;
+    }
+
     public void clearAll() {
         if (readOnly) {
             throw new UnsupportedOperationException("Cannot call clearAll() on read-only repository view");
@@ -448,6 +656,8 @@ public class TriggerHistoryRepository {
             stmt.execute("DELETE FROM active_drawdown_baseline");
             stmt.execute("DELETE FROM nifty_tri_watermark");
             stmt.execute("DELETE FROM scheduled_rebalance_history");
+            stmt.execute("DELETE FROM loss_carry_forward");
+            stmt.execute("DELETE FROM pending_rebalance_orders");
         } catch (SQLException e) {
             throw new RuntimeException("Failed to clear trigger history", e);
         }

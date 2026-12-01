@@ -118,6 +118,59 @@ public class FireTracker {
         public BigDecimal monthlyContribution() { return monthlyContribution; }
         public LocalDate nextReviewDate() { return nextReviewDate; }
         public List<FireScenario> scenarios() { return scenarios; }
+
+        public static java.io.File resolveProfileFile() {
+            String rulesDirEnv = System.getenv("RULES_DIR");
+            List<java.io.File> fileLocations = new ArrayList<>();
+            if (rulesDirEnv != null && !rulesDirEnv.isBlank()) {
+                fileLocations.add(new java.io.File(rulesDirEnv, "fire_profile.yaml"));
+            }
+            fileLocations.add(new java.io.File("rules/fire_profile.yaml"));
+            fileLocations.add(new java.io.File("core-node/rules/fire_profile.yaml"));
+            fileLocations.add(new java.io.File("../rules/fire_profile.yaml"));
+            fileLocations.add(new java.io.File("../../rules/fire_profile.yaml"));
+            fileLocations.add(new java.io.File("/app/rules/fire_profile.yaml"));
+            for (java.io.File f : fileLocations) {
+                if (f.exists()) return f;
+            }
+            throw new IllegalStateException("CRITICAL CONFIG ERROR: File rules/fire_profile.yaml not found at any search location!");
+        }
+
+        @SuppressWarnings("unchecked")
+        public static synchronized void updateProfile(
+            String activeScenarioId,
+            BigDecimal swrPercent,
+            BigDecimal monthlyContribution,
+            BigDecimal realReturnRatePct
+        ) {
+            java.io.File profileFile = resolveProfileFile();
+            try {
+                com.fasterxml.jackson.databind.ObjectMapper mapper =
+                    new com.fasterxml.jackson.databind.ObjectMapper(new com.fasterxml.jackson.dataformat.yaml.YAMLFactory());
+                Map<String, Object> data = mapper.readValue(profileFile, Map.class);
+                if (swrPercent != null && swrPercent.compareTo(BigDecimal.ZERO) > 0) {
+                    data.put("swr_percent", swrPercent.doubleValue());
+                }
+                if (monthlyContribution != null && monthlyContribution.compareTo(BigDecimal.ZERO) >= 0) {
+                    data.put("monthly_contribution", monthlyContribution.doubleValue());
+                }
+                if (realReturnRatePct != null && realReturnRatePct.compareTo(BigDecimal.ZERO) > 0) {
+                    data.put("real_return_rate_pct", realReturnRatePct.doubleValue());
+                }
+                if (activeScenarioId != null && !activeScenarioId.isBlank() && data.get("scenarios") instanceof List<?> list) {
+                    for (Object item : list) {
+                        if (item instanceof Map<?, ?> rawMap) {
+                            Map<String, Object> m = (Map<String, Object>) rawMap;
+                            String id = String.valueOf(m.get("id"));
+                            m.put("active", activeScenarioId.equalsIgnoreCase(id));
+                        }
+                    }
+                }
+                mapper.writeValue(profileFile, data);
+            } catch (Exception e) {
+                throw new IllegalStateException("Failed to update fire_profile.yaml: " + e.getMessage(), e);
+            }
+        }
     }
 
     public record FireSummary(

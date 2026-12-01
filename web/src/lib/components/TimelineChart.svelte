@@ -10,7 +10,7 @@
     type ISeriesApi 
   } from 'lightweight-charts';
   import { TrendingUp, Shield } from '@lucide/svelte';
-  import type { NetworthTrendDto } from '../api';
+  import { fetchBenchmarkSeries, type NetworthTrendDto } from '../api';
   import { formatCompactINR } from '../formatters';
 
   interface Props {
@@ -37,6 +37,10 @@
   let chart: IChartApi | null = null;
   let areaSeries: any = null;
   let investedSeries: any = null;
+  let benchmarkSeries: any = null;
+  let benchDates = $state<string[]>([]);
+  let benchLevels = $state<number[]>([]);
+  let showBenchmark = $state(true);
   let activeRange = $state<'1M' | '3M' | '6M' | '1Y' | 'ALL'>('ALL');
   let resizeObserver: ResizeObserver | null = null;
 
@@ -105,13 +109,25 @@
         }
       };
 
+      const benchmarkOptions = {
+        color: '#F59E0B',
+        lineWidth: 1,
+        lineStyle: LineStyle.Dashed,
+        priceFormat: {
+          type: 'custom',
+          formatter: (price: number) => formatCompactINR(price, effectiveQuiet)
+        }
+      };
+
       // Support Lightweight Charts v5 (addSeries) and v4 (addAreaSeries)
       if (typeof (chart as any).addSeries === 'function' && AreaSeries) {
         areaSeries = (chart as any).addSeries(AreaSeries, areaOptions);
         investedSeries = (chart as any).addSeries(LineSeries, lineOptions);
+        benchmarkSeries = (chart as any).addSeries(LineSeries, benchmarkOptions);
       } else if (typeof (chart as any).addAreaSeries === 'function') {
         areaSeries = (chart as any).addAreaSeries(areaOptions);
         investedSeries = (chart as any).addLineSeries(lineOptions);
+        benchmarkSeries = (chart as any).addLineSeries(benchmarkOptions);
       }
 
       updateChartData();
@@ -195,6 +211,47 @@
     try {
       areaSeries.setData(areaPoints);
       investedSeries.setData(linePoints);
+
+      if (benchmarkSeries) {
+        if (showBenchmark && benchDates.length > 0 && filtered.dates.length > 0) {
+          const benchMap = new Map<string, number>();
+          for (let i = 0; i < benchDates.length; i++) {
+            benchMap.set(benchDates[i], benchLevels[i]);
+          }
+          // Find base benchmark level at or closest prior to filtered.dates[0]
+          const startPortfolioVal = filtered.values[0] || 0;
+          let baseBenchLevel = 0;
+          let lastKnownBench = 0;
+          const benchPoints: { time: string; value: number }[] = [];
+          for (let i = 0; i < filtered.dates.length; i++) {
+            const dt = filtered.dates[i];
+            if (benchMap.has(dt)) {
+              lastKnownBench = benchMap.get(dt)!;
+            } else {
+              // Binary/linear fallback to latest benchmark <= dt
+              for (let j = benchDates.length - 1; j >= 0; j--) {
+                if (benchDates[j] <= dt) {
+                  lastKnownBench = benchLevels[j];
+                  break;
+                }
+              }
+            }
+            if (baseBenchLevel === 0 && lastKnownBench > 0) {
+              baseBenchLevel = lastKnownBench;
+            }
+            if (baseBenchLevel > 0 && lastKnownBench > 0 && startPortfolioVal > 0) {
+              benchPoints.push({
+                time: dt,
+                value: Math.round((startPortfolioVal * (lastKnownBench / baseBenchLevel)) * 100) / 100
+              });
+            }
+          }
+          benchmarkSeries.setData(benchPoints);
+        } else {
+          benchmarkSeries.setData([]);
+        }
+      }
+
       chart.timeScale().fitContent();
     } catch (e) {
       console.warn('Chart data update non-critical warning:', e);
@@ -208,6 +265,15 @@
 
   onMount(() => {
     initChart();
+    fetchBenchmarkSeries('NIFTY_500_TRI')
+      .then((res) => {
+        if (res?.dates?.length && res?.levels?.length) {
+          benchDates = res.dates;
+          benchLevels = res.levels;
+          updateChartData();
+        }
+      })
+      .catch(() => {});
   });
 
   onDestroy(() => {
@@ -261,6 +327,17 @@
     <div class="legend-item">
       <span class="legend-line line-cyan"></span>
       <span class="legend-label">Total Portfolio Net Worth</span>
+    </div>
+    <div class="legend-item">
+      <button
+        type="button"
+        style="background:none;border:none;color:inherit;display:inline-flex;align-items:center;gap:0.4rem;cursor:pointer;padding:0;font:inherit;opacity:{showBenchmark ? 1 : 0.45};"
+        onclick={() => { showBenchmark = !showBenchmark; updateChartData(); }}
+        title="Toggle Nifty 500 TRI normalized comparison"
+      >
+        <span class="legend-line" style="border-top:2px dashed #F59E0B;width:16px;height:0;"></span>
+        <span class="legend-label">Nifty 500 TRI (Indexed)</span>
+      </button>
     </div>
     <div class="legend-item">
       <span class="legend-line line-grey"></span>

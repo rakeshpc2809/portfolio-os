@@ -30,23 +30,23 @@ drill-recovery:
 
 # Fast multi-threaded compilation across all CPU cores (skipping tests)
 build-core:
-    cd core-node && env -u _JAVA_OPTIONS JAVA_HOME="${JAVA_HOME:-/home/rakeshpc/.jdks/jdk-21}" {{MVN}} compile -T 1C
+    cd core-node && env -u _JAVA_OPTIONS {{MVN}} compile -T 1C
 
 # Build full executable JAR package (multi-threaded, skip tests for speed)
 package-core:
-    cd core-node && env -u _JAVA_OPTIONS JAVA_HOME="${JAVA_HOME:-/home/rakeshpc/.jdks/jdk-21}" {{MVN}} package -T 1C -DskipTests
+    cd core-node && env -u _JAVA_OPTIONS {{MVN}} package -T 1C -DskipTests
 
 # Run test suite with multi-threaded executor
 test-core:
-    cd core-node && env -u _JAVA_OPTIONS -u SQLITE_PATH -u DUCKDB_PATH JAVA_HOME="${JAVA_HOME:-/home/rakeshpc/.jdks/jdk-21}" {{MVN}} test -T 1C
+    cd core-node && env -u _JAVA_OPTIONS -u SQLITE_PATH -u DUCKDB_PATH {{MVN}} test -T 1C
 
 # Run Spring Boot app locally in foreground
 run-core:
-    cd core-node && env -u _JAVA_OPTIONS JAVA_HOME="${JAVA_HOME:-/home/rakeshpc/.jdks/jdk-21}" {{MVN}} spring-boot:run
+    cd core-node && env -u _JAVA_OPTIONS {{MVN}} spring-boot:run
 
 # Clean Maven target directory
 clean-core:
-    cd core-node && env -u _JAVA_OPTIONS JAVA_HOME="${JAVA_HOME:-/home/rakeshpc/.jdks/jdk-21}" {{MVN}} clean
+    cd core-node && env -u _JAVA_OPTIONS {{MVN}} clean
 
 
 # -------------------------------------------------------------

@@ -163,6 +163,10 @@ public class StatementIngestionUseCase {
                 // Write to primary SQLite Ledger (Fix #1: sequential hash chain for new events)
                 eventStore.appendEvents(newTaxEvents);
 
+                if (marketDataRepository != null && marketDataRepository.getTriggerHistoryRepository() != null) {
+                    marketDataRepository.getTriggerHistoryRepository().reconcileOrdersWithEvents(newTaxEvents);
+                }
+
                 // Invalidate market data trend cache and central ledger cache
                 if (marketDataRepository != null) {
                     marketDataRepository.invalidateTrendCache();

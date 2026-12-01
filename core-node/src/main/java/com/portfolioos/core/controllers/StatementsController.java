@@ -37,22 +37,39 @@ public class StatementsController {
     private final String customPythonPath;
     private final String scriptPath;
     private final ObjectMapper objectMapper;
+    private final com.portfolioos.core.ports.EventStorePort eventStore;
+    private final com.portfolioos.core.persistence.MarketDataRepository marketDataRepository;
+    private final com.portfolioos.core.service.LedgerCacheService cacheService;
 
     @Autowired
     public StatementsController(
         StatementIngestionUseCase ingestionUseCase,
         @Value("${cas.parser.python:}") String customPythonPath,
-        @Value("${cas.parser.script:quant-sidecar/parse_cas.py}") String scriptPath
+        @Value("${cas.parser.script:quant-sidecar/parse_cas.py}") String scriptPath,
+        @Autowired(required = false) com.portfolioos.core.ports.EventStorePort eventStore,
+        @Autowired(required = false) com.portfolioos.core.persistence.MarketDataRepository marketDataRepository,
+        @Autowired(required = false) com.portfolioos.core.service.LedgerCacheService cacheService
     ) {
         this.ingestionUseCase = ingestionUseCase;
         this.customPythonPath = customPythonPath;
         this.scriptPath = scriptPath;
         this.objectMapper = new ObjectMapper()
             .configure(DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES, false);
+        this.eventStore = eventStore;
+        this.marketDataRepository = marketDataRepository;
+        this.cacheService = cacheService;
+    }
+
+    public StatementsController(
+        StatementIngestionUseCase ingestionUseCase,
+        String customPythonPath,
+        String scriptPath
+    ) {
+        this(ingestionUseCase, customPythonPath, scriptPath, null, null, null);
     }
 
     public StatementsController(StatementIngestionUseCase ingestionUseCase) {
-        this(ingestionUseCase, "", "quant-sidecar/parse_cas.py");
+        this(ingestionUseCase, "", "quant-sidecar/parse_cas.py", null, null, null);
     }
 
     private String resolvePythonBinary() {
@@ -270,5 +287,82 @@ public class StatementsController {
                 } catch (IOException ignored) {}
             }
         }
+    }
+
+    public record ManualEventRequest(
+        String assetId,
+        String assetName,
+        String isin,
+        String folioNo,
+        com.portfolioos.core.model.EventType eventType,
+        java.time.LocalDate eventDate,
+        java.math.BigDecimal units,
+        java.math.BigDecimal pricePerUnit,
+        java.math.BigDecimal grossAmount
+    ) {}
+
+    @PostMapping("/manual-event")
+    public ResponseEntity<?> appendManualEvent(@RequestBody ManualEventRequest req) {
+        if (eventStore == null) {
+            return ResponseEntity.status(503).body(Map.of("error", "EventStore not configured"));
+        }
+        if (req == null || req.assetId() == null || req.assetId().isBlank()
+            || req.eventType() == null || req.eventDate() == null
+            || req.units() == null || req.units().compareTo(java.math.BigDecimal.ZERO) <= 0
+            || req.pricePerUnit() == null || req.pricePerUnit().compareTo(java.math.BigDecimal.ZERO) < 0) {
+            return ResponseEntity.badRequest().body(Map.of(
+                "error", "INVALID_MANUAL_EVENT",
+                "message", "assetId, eventType, eventDate, positive units, and non-negative pricePerUnit are required."
+            ));
+        }
+        java.math.BigDecimal gross = req.grossAmount() != null
+            ? req.grossAmount()
+            : req.units().multiply(req.pricePerUnit()).setScale(2, java.math.RoundingMode.HALF_UP);
+        TaxEvent event = new TaxEvent(
+            "MANUAL_" + java.util.UUID.randomUUID(),
+            req.assetId().trim(),
+            req.assetName() != null && !req.assetName().isBlank() ? req.assetName().trim() : req.assetId().trim(),
+            req.isin() != null && !req.isin().isBlank() ? req.isin().trim() : req.assetId().trim(),
+            req.folioNo() != null ? req.folioNo().trim() : null,
+            req.eventType(),
+            req.eventDate(),
+            req.units(),
+            req.pricePerUnit(),
+            gross,
+            "MANUAL_ENTRY",
+            java.time.Instant.now()
+        );
+        eventStore.appendEvent(event);
+        if (marketDataRepository != null) {
+            marketDataRepository.invalidateTrendCache();
+        }
+        if (cacheService != null) {
+            cacheService.invalidateCache();
+        }
+        return ResponseEntity.ok(Map.of("status", "RECORDED", "eventId", event.id()));
+    }
+
+    public record Fmv2018Request(
+        String isin,
+        java.math.BigDecimal fmv
+    ) {}
+
+    @PostMapping("/fmv-2018")
+    public ResponseEntity<?> saveFmv2018(@RequestBody Fmv2018Request req) {
+        if (marketDataRepository == null) {
+            return ResponseEntity.status(503).body(Map.of("error", "MarketDataRepository not configured"));
+        }
+        if (req == null || req.isin() == null || req.isin().isBlank()
+            || req.fmv() == null || req.fmv().compareTo(java.math.BigDecimal.ZERO) <= 0) {
+            return ResponseEntity.badRequest().body(Map.of(
+                "error", "INVALID_FMV_2018",
+                "message", "Valid isin and positive fmv are required."
+            ));
+        }
+        marketDataRepository.saveJan2018Fmv(req.isin().trim(), req.fmv());
+        if (cacheService != null) {
+            cacheService.invalidateCache();
+        }
+        return ResponseEntity.ok(Map.of("status", "SAVED", "isin", req.isin().trim(), "fmv", req.fmv()));
     }
 }

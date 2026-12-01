@@ -160,6 +160,36 @@ public class RebalancePlanEngine {
             if ("SCHEDULED".equalsIgnoreCase(triggerType) || "SCHEDULED_MAINTENANCE".equalsIgnoreCase(triggerType)) {
                 repository.recordScheduledRunExecution(LocalDateTime.now().getYear(), LocalDateTime.now().getMonthValue(), LocalDateTime.now());
             }
+            // Record pending settlement orders (T+1/T+2) for CAS reconciliation
+            if (plan.sellSide() != null && plan.sellSide().waterfall() != null) {
+                Map<String, BigDecimal> sellByFund = new java.util.LinkedHashMap<>();
+                Map<String, String> sellNames = new HashMap<>();
+                for (WaterfallTierDto tier : plan.sellSide().waterfall()) {
+                    if (tier.lots() == null) continue;
+                    for (RebalanceLotImpactDto lot : tier.lots()) {
+                        if (lot.fundId() != null && lot.saleProceeds() != null && lot.saleProceeds().compareTo(BigDecimal.ZERO) > 0) {
+                            sellByFund.merge(lot.fundId(), lot.saleProceeds(), BigDecimal::add);
+                            sellNames.putIfAbsent(lot.fundId(), lot.fundName());
+                        }
+                    }
+                }
+                sellByFund.forEach((fundId, amt) -> repository.recordPendingOrder(
+                    planId + "_SELL_" + fundId, planId, fundId, sellNames.get(fundId), "SELL", amt
+                ));
+            }
+            if (plan.buySide() != null && plan.buySide().buckets() != null) {
+                for (RebalanceBucketAllocationDto b : plan.buySide().buckets()) {
+                    if (b.fundBreakdown() != null && !b.fundBreakdown().isEmpty()) {
+                        for (FundAllocationDto f : b.fundBreakdown()) {
+                            if (f.fundId() != null && f.amount() != null && f.amount().compareTo(BigDecimal.ZERO) > 0) {
+                                repository.recordPendingOrder(
+                                    planId + "_BUY_" + f.fundId(), planId, f.fundId(), f.fundName(), "BUY", f.amount()
+                                );
+                            }
+                        }
+                    }
+                }
+            }
         return plan;
     }
 
@@ -438,6 +468,7 @@ public class RebalancePlanEngine {
         BigDecimal soldLegacyAmount = BigDecimal.ZERO;
         BigDecimal soldCoreAmount = BigDecimal.ZERO;
         Map<BucketEngine.Bucket, BigDecimal> bucketSoldAmounts = new HashMap<>();
+        Map<String, BigDecimal> fundSoldAmounts = new HashMap<>();
         boolean isUrgent = PortfolioConstants.isUrgentRebalance(ddPct);
         List<Lot> workingLots = new ArrayList<>(openLots != null ? openLots : List.of());
 
@@ -707,7 +738,18 @@ public class RebalancePlanEngine {
             }
         }
 
-        // Income-tax Act, 2025 Section 108 / ITA 1961 Section 70 Statutory Loss Netting
+        // Income-tax Act, 2025 Section 108 / ITA 1961 Section 70 & 74 Statutory Loss Netting
+        if (triggerEvaluator != null && triggerEvaluator.getRepository() != null) {
+            var bf = triggerEvaluator.getRepository().getLossCarryForward(fiscalYear);
+            if (bf.isPresent()) {
+                if (bf.get().stclBroughtForward() != null) {
+                    grossStcl = grossStcl.add(bf.get().stclBroughtForward());
+                }
+                if (bf.get().ltclBroughtForward() != null) {
+                    grossLtcl = grossLtcl.add(bf.get().ltclBroughtForward());
+                }
+            }
+        }
         TaxRulesConfig rules = TaxRulesLoader.loadRules(fiscalYear);
         Section70NettingResult nettingResult = applySection70Netting(
             grossStcgEquity,
@@ -779,6 +821,10 @@ public class RebalancePlanEngine {
                     soldCoreLots.add(lotImpact);
                     soldCoreAmount = soldCoreAmount.add(step.proceeds());
                     bucketSoldAmounts.put(lotBucket, bucketSoldAmounts.getOrDefault(lotBucket, BigDecimal.ZERO).add(step.proceeds()));
+                }
+                if (step.assetId() != null) {
+                    String fk = step.assetId().toLowerCase().trim();
+                    fundSoldAmounts.put(fk, fundSoldAmounts.getOrDefault(fk, BigDecimal.ZERO).add(step.proceeds()));
                 }
             }
         }
@@ -887,6 +933,8 @@ public class RebalancePlanEngine {
             tType = com.portfolioos.core.service.RebalanceTriggerEvaluator.TriggerType.DRIFT;
         } else if ("CASH_INFLOW_NEEDED".equalsIgnoreCase(resolvedType)) {
             tType = com.portfolioos.core.service.RebalanceTriggerEvaluator.TriggerType.CASH_INFLOW_NEEDED;
+        } else if (isLumpsum && ddPct >= 10.0) {
+            tType = com.portfolioos.core.service.RebalanceTriggerEvaluator.TriggerType.DRAWDOWN;
         } else {
             tType = com.portfolioos.core.service.RebalanceTriggerEvaluator.TriggerType.NONE;
         }
@@ -897,7 +945,7 @@ public class RebalancePlanEngine {
         }
         com.portfolioos.core.valuation.RebalanceWaterfallEngine.RoutingResult routingResult = null;
 
-        if (hasWaterfallBuckets && !isLumpsum) {
+        if (hasWaterfallBuckets) {
             BigDecimal coreTrimProceeds = bucketSoldAmounts.getOrDefault(BucketEngine.Bucket.EQUITY_CORE, BigDecimal.ZERO);
             BigDecimal generalPool = totalPool.subtract(coreTrimProceeds).max(BigDecimal.ZERO);
             BigDecimal effectiveActiveCorpus = postActiveCorpus.compareTo(BigDecimal.ZERO) > 0 ? postActiveCorpus : sellSideActiveCorpus;
@@ -928,6 +976,7 @@ public class RebalancePlanEngine {
         }
 
         List<RebalanceBucketAllocationDto> buyBuckets = new ArrayList<>();
+        BigDecimal totalNonRoutedAllocated = BigDecimal.ZERO;
 
         for (BucketEngine.BucketTarget target : activeTargets) {
             String bucketName = target.bucket().name();
@@ -947,6 +996,7 @@ public class RebalancePlanEngine {
                 amountAllocated = BigDecimal.ZERO;
             } else if (totalShortfall.compareTo(BigDecimal.ZERO) > 0 && shortfall.compareTo(BigDecimal.ZERO) > 0) {
                 amountAllocated = totalPool.multiply(shortfall).divide(totalShortfall, 2, RoundingMode.HALF_UP).min(shortfall);
+                totalNonRoutedAllocated = totalNonRoutedAllocated.add(amountAllocated);
             }
 
             BigDecimal soldFromBucket = bucketSoldAmounts.getOrDefault(target.bucket(), BigDecimal.ZERO);
@@ -958,7 +1008,7 @@ public class RebalancePlanEngine {
             double postPct = (postActiveCorpus.compareTo(BigDecimal.ZERO) > 0) ?
                 Math.round((postVal.doubleValue() / postActiveCorpus.doubleValue()) * 1000.0) / 10.0 : currentPct;
 
-            List<FundAllocationDto> realFunds = resolveRealFundBreakdown(target.bucket(), amountAllocated, activeVersion, openLots, navMap, liveCorpus, postCorpus);
+            List<FundAllocationDto> realFunds = resolveRealFundBreakdown(target.bucket(), amountAllocated, activeVersion, openLots, navMap, liveCorpus, postCorpus, fundSoldAmounts);
 
             buyBuckets.add(new RebalanceBucketAllocationDto(
                 bucketName,
@@ -970,7 +1020,11 @@ public class RebalancePlanEngine {
             ));
         }
 
-        BigDecimal cashOverflow = (routingResult != null) ? routingResult.cashOverflowInr() : BigDecimal.ZERO;
+        BigDecimal cashOverflow = (routingResult != null)
+            ? routingResult.cashOverflowInr()
+            : ("CASH_INFLOW_NEEDED".equals(resolvedType)
+                ? BigDecimal.ZERO
+                : totalPool.subtract(totalNonRoutedAllocated).max(BigDecimal.ZERO));
         BuySidePlanDto buySide = new BuySidePlanDto(totalPool, isLumpsum, buyBuckets, cashOverflow);
 
         // 5. Templated Narrative
@@ -1074,7 +1128,7 @@ public class RebalancePlanEngine {
         // 6-Invariant Runtime Firewall: Verify invariants before computing digest and releasing plan
         BigDecimal actualSoldAmount = (sellSide != null && sellSide.totalRequired() != null)
             ? sellSide.totalRequired() : BigDecimal.ZERO;
-        if (hasWaterfallBuckets && !isLumpsum && v24Config != null && sellSide != null && buySide != null && (!buyBuckets.isEmpty() || actualSoldAmount.compareTo(BigDecimal.ZERO) > 0)) {
+        if (hasWaterfallBuckets && v24Config != null && sellSide != null && buySide != null && (!buyBuckets.isEmpty() || actualSoldAmount.compareTo(BigDecimal.ZERO) > 0)) {
             com.portfolioos.core.valuation.RebalanceInvariantVerifier verifier = new com.portfolioos.core.valuation.RebalanceInvariantVerifier();
 
             Map<String, String> lotFolioMap = new HashMap<>();
@@ -1183,6 +1237,8 @@ public class RebalancePlanEngine {
             boolean coreTrimmed = bucketSoldAmounts.getOrDefault(BucketEngine.Bucket.EQUITY_CORE, BigDecimal.ZERO).compareTo(BigDecimal.ZERO) > 0;
             BigDecimal effectiveCorpus = postActiveCorpus.compareTo(BigDecimal.ZERO) > 0 ? postActiveCorpus : (sellSideActiveCorpus.compareTo(BigDecimal.ZERO) > 0 ? sellSideActiveCorpus : liveCorpus);
 
+            BigDecimal freshCashInflow = isLumpsum && manualLumpsumAmount != null ? manualLumpsumAmount : BigDecimal.ZERO;
+
             com.portfolioos.core.valuation.RebalanceInvariantVerifier.VerifiablePlan vPlan =
                 new com.portfolioos.core.valuation.RebalanceInvariantVerifier.VerifiablePlan(
                     tType,
@@ -1195,7 +1251,8 @@ public class RebalancePlanEngine {
                     postTradeVals,
                     cashOverflow,
                     summaryTax,
-                    remainingExemption
+                    remainingExemption,
+                    freshCashInflow
                 );
 
             // FAIL CLOSED: Invariant violation aborts plan creation
@@ -1255,6 +1312,19 @@ public class RebalancePlanEngine {
         BigDecimal preActiveCorpus,
         BigDecimal postActiveCorpus
     ) {
+        return resolveRealFundBreakdown(bucket, totalAmount, activeVersion, openLots, navMap, preActiveCorpus, postActiveCorpus, Map.of());
+    }
+
+    public static List<FundAllocationDto> resolveRealFundBreakdown(
+        BucketEngine.Bucket bucket,
+        BigDecimal totalAmount,
+        BucketConfigLoader.BucketTargetVersion activeVersion,
+        List<Lot> openLots,
+        Map<String, BigDecimal> navMap,
+        BigDecimal preActiveCorpus,
+        BigDecimal postActiveCorpus,
+        Map<String, BigDecimal> fundSoldAmounts
+    ) {
         if (totalAmount == null || totalAmount.compareTo(BigDecimal.ZERO) <= 0) {
             return List.of();
         }
@@ -1308,14 +1378,26 @@ public class RebalancePlanEngine {
         BigDecimal minOrder = v24.globalInvariants().minTradeAmountInr();
 
         List<BigDecimal> preValList = new ArrayList<>();
+        List<BigDecimal> soldValList = new ArrayList<>();
+        List<BigDecimal> postSellValList = new ArrayList<>();
         for (BucketConfigLoader.PreferredFundConfig pf : prefFunds) {
             BigDecimal preVal = BigDecimal.ZERO;
-            if (pf.fundId() != null && fundValByAssetId.containsKey(pf.fundId().toLowerCase().trim())) {
-                preVal = fundValByAssetId.get(pf.fundId().toLowerCase().trim());
-            } else if (pf.fundName() != null && fundValByName.containsKey(pf.fundName().toLowerCase().trim())) {
+            BigDecimal soldVal = BigDecimal.ZERO;
+            if (pf.fundId() != null) {
+                String fk = pf.fundId().toLowerCase().trim();
+                if (fundValByAssetId.containsKey(fk)) {
+                    preVal = fundValByAssetId.get(fk);
+                }
+                if (fundSoldAmounts != null && fundSoldAmounts.containsKey(fk)) {
+                    soldVal = fundSoldAmounts.get(fk);
+                }
+            }
+            if (preVal.compareTo(BigDecimal.ZERO) == 0 && pf.fundName() != null && fundValByName.containsKey(pf.fundName().toLowerCase().trim())) {
                 preVal = fundValByName.get(pf.fundName().toLowerCase().trim());
             }
             preValList.add(preVal);
+            soldValList.add(soldVal);
+            postSellValList.add(preVal.subtract(soldVal).max(BigDecimal.ZERO));
         }
 
         List<BigDecimal> allocations = new ArrayList<>();
@@ -1323,19 +1405,105 @@ public class RebalancePlanEngine {
             allocations.add(BigDecimal.ZERO);
         }
 
+        // Check intra-bucket 60/40 skewing rule (bucket_targets.yaml:46-51)
+        com.portfolioos.core.config.BucketTargetsConfig.IntraBucketRoutingSpec intraSpec = null;
+        if (v24.buckets() != null) {
+            var bSpec = v24.buckets().get(mapToV24BucketType(bucket));
+            if (bSpec != null) {
+                intraSpec = bSpec.intraBucketRouting();
+            }
+        }
+        boolean applyIntraSkew = false;
+        if (intraSpec != null && prefFunds.size() >= 2 && intraSpec.primaryTargetRatio() != null && intraSpec.ratioBand() != null) {
+            int primaryIdx = 0;
+            if (intraSpec.primaryIsin() != null) {
+                for (int i = 0; i < prefFunds.size(); i++) {
+                    if (intraSpec.primaryIsin().equalsIgnoreCase(prefFunds.get(i).fundId())) {
+                        primaryIdx = i;
+                        break;
+                    }
+                }
+            }
+            BigDecimal bucketPostSellTotal = postSellValList.stream().reduce(BigDecimal.ZERO, BigDecimal::add);
+            if (bucketPostSellTotal.compareTo(BigDecimal.ZERO) > 0) {
+                BigDecimal currentPrimaryRatio = postSellValList.get(primaryIdx)
+                    .divide(bucketPostSellTotal, 4, RoundingMode.HALF_UP);
+                BigDecimal lowerBound = intraSpec.primaryTargetRatio().subtract(intraSpec.ratioBand());
+                BigDecimal upperBound = intraSpec.primaryTargetRatio().add(intraSpec.ratioBand());
+                if (currentPrimaryRatio.compareTo(lowerBound) < 0 || currentPrimaryRatio.compareTo(upperBound) > 0) {
+                    applyIntraSkew = true;
+                }
+            }
+        }
+
         BigDecimal thresholdAllFunds = minOrder.multiply(BigDecimal.valueOf(prefFunds.size()));
         if (totalAmount.compareTo(thresholdAllFunds) < 0) {
             // Bug C: If totalAmount < prefFunds.size() * minOrder, allocate totalAmount
-            // entirely to the most underweight scheme (lowest preVal).
+            // entirely to the most underweight scheme (lowest postSellVal).
             int lowestIdx = 0;
-            BigDecimal minPreVal = preValList.get(0);
+            BigDecimal minPostSell = postSellValList.get(0);
             for (int i = 1; i < prefFunds.size(); i++) {
-                if (preValList.get(i).compareTo(minPreVal) < 0) {
-                    minPreVal = preValList.get(i);
+                if (postSellValList.get(i).compareTo(minPostSell) < 0) {
+                    minPostSell = postSellValList.get(i);
                     lowestIdx = i;
                 }
             }
             allocations.set(lowestIdx, totalAmount);
+        } else if (applyIntraSkew) {
+            // Piggyback-only intra-bucket skewing: allocate incoming cash toward underweight funds
+            // to restore target intra-bucket weights (e.g. 60/40)
+            BigDecimal bucketPostBuyTotal = postSellValList.stream().reduce(BigDecimal.ZERO, BigDecimal::add).add(totalAmount);
+            List<BigDecimal> deficits = new ArrayList<>();
+            BigDecimal totalDeficit = BigDecimal.ZERO;
+            for (int i = 0; i < prefFunds.size(); i++) {
+                BigDecimal targetFundVal = bucketPostBuyTotal.multiply(BigDecimal.valueOf(prefFunds.get(i).allocationWeight()));
+                BigDecimal def = targetFundVal.subtract(postSellValList.get(i)).max(BigDecimal.ZERO);
+                deficits.add(def);
+                totalDeficit = totalDeficit.add(def);
+            }
+            if (totalDeficit.compareTo(BigDecimal.ZERO) > 0) {
+                BigDecimal remaining = totalAmount;
+                int lastNonZeroIdx = -1;
+                for (int i = 0; i < prefFunds.size(); i++) {
+                    if (deficits.get(i).compareTo(BigDecimal.ZERO) > 0) {
+                        lastNonZeroIdx = i;
+                    }
+                }
+                for (int i = 0; i < prefFunds.size(); i++) {
+                    BigDecimal alloc;
+                    if (i == lastNonZeroIdx) {
+                        alloc = remaining;
+                    } else if (deficits.get(i).compareTo(BigDecimal.ZERO) > 0) {
+                        alloc = totalAmount.multiply(deficits.get(i)).divide(totalDeficit, 2, RoundingMode.HALF_UP);
+                        remaining = remaining.subtract(alloc);
+                    } else {
+                        alloc = BigDecimal.ZERO;
+                    }
+                    allocations.set(i, alloc);
+                }
+            } else {
+                allocations.set(0, totalAmount);
+            }
+
+            // Roll any < minOrder fractional allocations into the largest-allocation scheme
+            int primaryDestIdx = 0;
+            for (int i = 1; i < allocations.size(); i++) {
+                if (allocations.get(i).compareTo(allocations.get(primaryDestIdx)) > 0) {
+                    primaryDestIdx = i;
+                }
+            }
+            BigDecimal rolled = BigDecimal.ZERO;
+            for (int i = 0; i < allocations.size(); i++) {
+                if (i == primaryDestIdx) continue;
+                BigDecimal a = allocations.get(i);
+                if (a.compareTo(BigDecimal.ZERO) > 0 && a.compareTo(minOrder) < 0) {
+                    rolled = rolled.add(a);
+                    allocations.set(i, BigDecimal.ZERO);
+                }
+            }
+            if (rolled.compareTo(BigDecimal.ZERO) > 0) {
+                allocations.set(primaryDestIdx, allocations.get(primaryDestIdx).add(rolled));
+            }
         } else {
             // If totalAmount >= prefFunds.size() * minOrder, do weighted allocation
             BigDecimal remaining = totalAmount;
@@ -1370,7 +1538,7 @@ public class RebalancePlanEngine {
             BucketConfigLoader.PreferredFundConfig pf = prefFunds.get(i);
             BigDecimal alloc = allocations.get(i);
             BigDecimal preVal = preValList.get(i);
-            BigDecimal postVal = preVal.add(alloc);
+            BigDecimal postVal = postSellValList.get(i).add(alloc);
             double currentPct = (preActiveCorpus != null && preActiveCorpus.compareTo(BigDecimal.ZERO) > 0)
                 ? Math.round((preVal.doubleValue() / preActiveCorpus.doubleValue()) * 1000.0) / 10.0
                 : 0.0;

@@ -3,6 +3,7 @@
   "files": {
     "includes": [
       "core-node/src/main/resources/static/**",
+      "web/src/**",
       "*.json",
       "!core-node/src/main/resources/static/assets/**",
       "!**/target/**",
